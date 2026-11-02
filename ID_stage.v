@@ -6,19 +6,19 @@ module ID_stage (
     input  wire        wb_ex,       // WB异常提交，优先清空本级年轻指令
     input  wire        ertn_flush,  // 来自WB：ertn本拍生效，取消ID中的年轻指令
     input  wire        has_int,     // 当前有需要响应的中断，从csr.v中接入
-    // 以下三个信号表示：前面的CSR写指令或ertn将改变中断使能/状态，但修改尚未生效。
+    // 以下三个信号表示：前面的CSR写指令或ertn将改变中断使能/状态，但修改尚未生效。 这里涉及RAW数据相关，所以阻塞ID级指令直到写者退出流水线
     // ID必须等它们在WB完成更新后再判断中断；若ertn在WB生效，ID中的旧路径指令会被取消。
-    input  wire        int_state_pending_EX,  // 相关指令还在EX，尚未更新CSR
-    input  wire        int_state_pending_MEM, // 相关指令已到MEM，仍未更新CSR
+    input  wire        int_state_pending_EX,  // 相关指令还在EX，尚未更新CSR (int:interrupt，中断)(EX级存在尚未生效的中断状态修改)
+    input  wire        int_state_pending_MEM, // 相关指令已到MEM，仍未更新CSR(EX级存在尚未生效的中断状态修改)
     input  wire        int_state_pending_WB,  // 相关指令已到WB，但要等本周期末的时钟沿才更新CSR
-    
+
     input  wire        IF_to_ID_valid,
     input  wire [`IF_TO_ID_BUS_WD-1:0] IF_to_ID_bus,
-    
+
     input  wire        EX_allowin,
     output wire [`ID_TO_EX_BUS_WD-1:0] ID_to_EX_bus,
     output wire        ID_to_EX_valid,
-    
+
     output wire        ID_allowin,
     // form WB stage
     input  wire        WB_rf_we,
@@ -27,6 +27,7 @@ module ID_stage (
 
     output wire        br_taken,
     output wire [31:0] br_target,
+    output wire        br_stall,
 
     // 判断数据相关的信号，来自EX,MEM,WB级（也被用于前递的判断）
     input  wire        EX_valid,
@@ -37,6 +38,8 @@ module ID_stage (
     input  wire [31:0] EX_wdata_forward,
 
     input  wire        MEM_valid,
+    input  wire        load_in_MEM,
+    input  wire        ms_forward_ready, // 说明如果ID级要采用MEM级前递的结果，必须等到MEM级准备好才行。如果MEM级有访存，则可能得等拿到rdata后才置起 
     input  wire [ 4:0] MEM_dest,
     input  wire        MEM_rf_we,
     input  wire        csr_in_MEM,  // MEM中有有效CSR指令，仍需等到WB取得返回值
@@ -55,6 +58,7 @@ reg         ID_valid;
 wire        pipeline_flush;         // 异常提交和ertn返回共用清空控制。
 
 wire        data_hazard;
+wire        mem_load_hazard;
 wire        csr_hazard;   // ID需要EX/MEM中CSR指令将写回的通用寄存器值，必须等待WB
 // 前面的指令将改变中断判断所用的CSR状态，而ID现在看到的还是旧状态，所以需要停顿。
 // 这与csr_hazard等待CSR指令返回的通用寄存器结果是两种不同的情况。
@@ -80,7 +84,7 @@ assign ID_allowin       = !ID_valid || ID_readygo && EX_allowin;
 // 已发现异常的指令不需要正常操作数，可以不等通用寄存器结果；但仍需等待中断状态更新，
 // 因为更新后的状态决定它是否应被标记为优先级更高的INT异常。
 assign ID_readygo       = !reset && !pipeline_flush && !int_state_hazard &&
-                          (ID_has_exception || (!data_hazard && !br_block && !csr_hazard));
+                          (ID_has_exception || (!data_hazard && !mem_load_hazard && !br_block && !csr_hazard));
 assign pipeline_flush   = wb_ex || ertn_flush;
 assign ID_to_EX_valid   = ID_valid && ID_readygo;
 assign int_state_hazard = ID_valid && (int_state_pending_EX ||
@@ -121,13 +125,13 @@ wire        ID_sel_rf_res;
 wire [31:0] ID_alu_src1;
 wire [31:0] ID_alu_src2;
 wire [`ALU_OP_WD-1:0] ID_alu_op;
-wire [31:0] ID_data_sram_wdata;  
-wire [ 3:0] ID_data_sram_we;
-wire        ID_data_sram_en;
+wire [31:0] ID_data_sram_wdata;
+wire [ 3:0] ID_data_sram_we;// 仅说明要写数据存储器，但并不是最终的wstrb
+wire        ID_data_sram_en;// 表明是合法的load/store指令
 wire        ID_is_div;      // 除法或取余指令
 wire        ID_div_signed;  // 有符号运算(求商或者取余)
 wire        ID_div_is_mod;  // 选择余数，否则选择商
-wire [ 1:0] ID_mem_size;    // 00为字，01为字节，10为半字
+wire [ 1:0] ID_mem_size;    // 00为字节，01为半字，10为字
 wire        ID_load_u;      // 进行零扩展
 wire        ID_is_rdcntvl;  // EX读取64位计时器的低32位
 wire        ID_is_rdcntvh;  // EX读取64位计时器的高32位
@@ -486,8 +490,8 @@ assign dst_is_r1        = inst_bl;
 // 涉及寄存器堆写操作
 assign gr_we            = ~inst_store & ~inst_cond_branch & ~inst_b & ~inst_ertn & ~inst_syscall & ~inst_break & ~inst_ine;
 assign mem_we           = inst_store;
-assign ID_dest          = dst_is_r1    ? 5'd1 : 
-                          inst_rdcntid ? rj   : 
+assign ID_dest          = dst_is_r1    ? 5'd1 :
+                          inst_rdcntid ? rj   :
                                          rd   ;    // rdcntid写rj，其余rdcnt指令写rd
 assign ID_rf_we         = gr_we && ID_valid && !ID_has_exception;
 
@@ -518,6 +522,14 @@ assign br_taken  = (   inst_beq  &&  rj_eq_rd
                     || inst_bl
                     || inst_b
                    ) && ID_valid && ID_readygo && EX_allowin && !ID_has_exception; // 只有正常指令有效发射时才能改变取指PC；中断标记同样禁止跳转
+// 如果ID级目标地址还没有计算完（因为需要load指令在MEM级的前递，但数据还没到CPU时），需要告诉pre-IF级，让其暂停发请求）
+assign br_stall = ID_valid && !ID_has_exception &&
+                  (inst_cond_branch || inst_jirl || inst_b || inst_bl) &&
+                  !(ID_readygo && EX_allowin);
+// ID级如果需要MEM级的load指令前递的结果，就必须阻塞直到MEM级的data RAM将数据传到MEM级(..._data_ok)
+assign mem_load_hazard = ID_valid && load_in_MEM && !ms_forward_ready && (MEM_dest != 5'b0) &&
+                       ((rj_used && MEM_dest == rj) || (rk_used && MEM_dest == rk) || (rd_used && MEM_dest == rd));
+// ID级计算的分支指令目标地址
 assign br_target = (inst_cond_branch || inst_bl || inst_b) ? (ID_pc + br_offs) :
                                                    /*inst_jirl*/ (rj_value_wb + jirl_offs);
 // 复用原有MEM,WB前递通路，涉及前递的跳转指令的寄存器值只用MEM,WB级前递结果和寄存器堆的结果，不用EX级结果，避免时序违例
@@ -525,16 +537,17 @@ assign br_target = (inst_cond_branch || inst_bl || inst_b) ? (ID_pc + br_offs) :
 assign rj_value_wb  = WB_forward_src1 ? WB_wdata_forward : rf_rdata1;
 assign rkd_value_wb = WB_forward_src2 ? WB_wdata_forward : rf_rdata2;
 
-assign ID_alu_src1 = (src1_is_pc) ? ID_pc[31:0] : 
+assign ID_alu_src1 = (src1_is_pc) ? ID_pc[31:0] :
                      (src1_is_0 ) ? 32'b0 : rj_value;
 assign ID_alu_src2 = (src2_is_imm)? imm   : rkd_value;
 
 assign ID_data_sram_we      = {4{mem_we && ID_valid && !ID_has_exception}};
 assign ID_data_sram_en      = ID_valid && (inst_store || inst_load) && !ID_has_exception;
 assign ID_data_sram_wdata   = rkd_value;
-assign ID_mem_size          = (inst_ld_b | inst_ld_bu | inst_st_b) ? 2'b01 :
-                              (inst_ld_h | inst_ld_hu | inst_st_h) ? 2'b10 : 
-                               2'b00;
+
+assign ID_mem_size          = (inst_ld_b | inst_ld_bu | inst_st_b) ? 2'b00 :
+                              (inst_ld_h | inst_ld_hu | inst_st_h) ? 2'b01 :
+                               2'b10;
 assign ID_load_u            = inst_ld_bu | inst_ld_hu;
 
 // 除法相关的信号：
@@ -603,8 +616,8 @@ assign rj_used = inst_add_w         |
                  inst_store         |
                  inst_jirl          |
                  inst_cond_branch   |
-                 inst_div_w         | 
-                 inst_div_wu        | 
+                 inst_div_w         |
+                 inst_div_wu        |
                  inst_mod_w         |
                  inst_mod_wu        |
                  inst_mul           |
@@ -623,24 +636,24 @@ assign rk_used = inst_add_w  |
                  inst_sll_w  |
                  inst_srl_w  |
                  inst_sra_w  |
-                 inst_div_w  | 
-                 inst_div_wu | 
+                 inst_div_w  |
+                 inst_div_wu |
                  inst_mod_w  |
                  inst_mod_wu |
                  inst_mul    |
                  inst_mulh   |
-                 inst_mulhu;                
+                 inst_mulhu;
 
 assign rd_used = inst_store | inst_cond_branch | inst_csrwr | inst_csrxchg;
 
 // CSR的真实返回值到WB才可用，禁止将其EX/MEM阶段的ALU输出当作有效前递值。
 assign  EX_forward_valid_prefix     = EX_valid && EX_rf_we && !csr_in_EX && EX_dest != 5'b0;
 assign  EX_forward_src1             = EX_forward_valid_prefix && rj_used && EX_dest == rj;
-assign  EX_forward_src2_rk          = EX_forward_valid_prefix  &&  EX_dest  == rk; 
+assign  EX_forward_src2_rk          = EX_forward_valid_prefix  &&  EX_dest  == rk;
 assign  EX_forward_src2_rd          = EX_forward_valid_prefix  &&  EX_dest  == rd;
 assign  EX_forward_src2             = (rk_used && EX_forward_src2_rk) || (rd_used && EX_forward_src2_rd);
 
-assign  MEM_forward_valid_prefix    = MEM_valid && MEM_rf_we && !csr_in_MEM && MEM_dest != 5'b0;
+assign  MEM_forward_valid_prefix    = ms_forward_ready && MEM_rf_we && !csr_in_MEM && MEM_dest != 5'b0;
 assign  MEM_forward_src1            = MEM_forward_valid_prefix && rj_used && MEM_dest == rj;
 assign  MEM_forward_src2_rk         = MEM_forward_valid_prefix  &&  MEM_dest == rk;
 assign  MEM_forward_src2_rd         = MEM_forward_valid_prefix  &&  MEM_dest == rd;

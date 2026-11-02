@@ -33,10 +33,6 @@ module csr (
     output wire [31:0]            ertn_entry   // 返回目标地址，后续由CSR.ERA提供给IF级
 );
 
-// 中断有效条件：全局使能开启，且至少一路挂起中断的局部使能开启。
-wire [12:0] estat_is;   // 各中断源拼合后的状态，区别于异常原因编码
-assign estat_is = {1'b0, estat_timer_is, 1'b0, estat_hw_is, estat_sw_is};
-assign has_int = ((estat_is & ecfg_lie) != 13'b0) && crmd_ie;
 
 // crmd：特权级plv，中断使能ie，直接地址翻译模式da，映射地址翻译模式pg，
 // PLV对应[1:0]，IE对应[2]；DA/PG对应[3]/[4]，选择地址翻译模式。
@@ -89,6 +85,11 @@ reg [31:0] save3;
 // 正常的csrwr/csrxchg允许写入；异常提交或ertn生效时，屏蔽软件写请求。
 wire csr_write;
 assign csr_write = csr_we && !wb_ex && !ertn_flush;
+
+// 中断有效条件：全局使能开启，且至少一路挂起中断的局部使能开启。
+wire [12:0] estat_is;   // 各中断源拼合后的状态，区别于异常原因编码
+assign estat_is = {1'b0, estat_timer_is, 1'b0, estat_hw_is, estat_sw_is};
+assign has_int = ((estat_is & ecfg_lie) != 13'b0) && crmd_ie;
 
 // 普通异常仅修改PLV/IE；DA/PG/DATF/DATM为常值，TLB留待后续实验。
 // CRMD的PLV/IE更新优先级：复位 > 异常提交 > ertn恢复 > CSR掩码写。

@@ -15,8 +15,11 @@ module EX_stage (
     output wire         EX_allowin,
     output wire         EX_to_MEM_valid,
     output wire [`EX_TO_MEM_BUS_WD-1:0] EX_to_MEM_bus,
-    output wire         EX_data_sram_en,
-    output wire [  3:0] EX_data_sram_we,
+    output wire         EX_data_sram_req,
+    output wire         EX_data_sram_wr,
+    output wire [  1:0] EX_data_sram_size,
+    input  wire         EX_data_sram_addr_ok,
+    output wire [  3:0] EX_data_sram_wstrb,
     output wire [ 31:0] EX_data_sram_addr,
     output wire [ 31:0] EX_data_sram_wdata,
 
@@ -82,7 +85,7 @@ wire        EX_mem_en;
 wire        EX_is_div;      // 除法或取余指令
 wire        EX_div_signed;  // 有符号运算(求商或者取余)
 wire        EX_div_is_mod;  // 选择余数，否则选择商
-wire [ 1:0] EX_mem_size;
+wire [ 1:0] EX_mem_size;    // 00为字节，01为半字，10为字
 wire        EX_load_unsigned;
 wire [31:0] EX_store_data;  // store 从ID接收的原始rd数据
 wire [ 3:0] EX_store_mask;
@@ -120,8 +123,8 @@ end
 assign EX_cnt_res = EX_is_rdcntvh ? timer_64[63:32] : timer_64[31:0];
 
 // 教材7.3.1.2：在EX发请求之前判断ALE。字访问检查低两位，半字检查最低位，字节无需对齐。
-assign EX_ale = EX_mem_en && (((EX_mem_size == 2'b00) && (EX_alu_res[1] | EX_alu_res[0])) ||
-                              ((EX_mem_size == 2'b10) && EX_alu_res[0]));
+assign EX_ale = EX_mem_en && (((EX_mem_size == 2'b10) && (EX_alu_res[1] | EX_alu_res[0])) ||
+                              ((EX_mem_size == 2'b01) && EX_alu_res[0]));
 // ALE为异常向量最低位，其余位来自ID；各级检测，WB按手册优先级统一选择原因。
 assign EX_exception_flags = EX_exception_flags_in | {{(`EXCEPTION_BUS_WD-1){1'b0}}, EX_ale};
 assign EX_has_exception = EX_exception_flags[`EXC_INT]  |
@@ -130,12 +133,14 @@ assign EX_has_exception = EX_exception_flags[`EXC_INT]  |
                           EX_exception_flags[`EXC_BRK]  |
                           EX_exception_flags[`EXC_SYS]  |
                           EX_exception_flags[`EXC_ALE];
-// 自身任意异常（含当拍ALE）、较老MEM异常或ertn、WB异常或返回均禁止发出请求。
+// EX级存在任意异常（含当拍ALE）、MEM级存在异常或ertn、WB级存在异常或ertn均禁止EX级向数据RAM发出请求。
 assign EX_request_allowed = EX_valid && !reset && !EX_has_exception && !mem_ex && !ertn_in_MEM && !pipeline_flush;
 
 // EX_readygo置1，要不然是非除法指令，要不然是除法指令且结果已经拿到下，下一拍就能送入MEM级(div_result_valid)或者EX级中有除法器结果的缓存（div_done）
 // 被标记中断的除法不启动IP，也不能等待除法结果；异常记录直接向WB传递。
-assign EX_readygo       = EX_has_exception || !EX_is_div || div_done || div_result_valid;
+assign EX_readygo       = EX_has_exception ||
+                          (EX_mem_en ? (EX_data_sram_req && EX_data_sram_addr_ok) :
+                           (!EX_is_div || div_done || div_result_valid));
 assign EX_to_MEM_valid  = EX_valid && EX_readygo && !pipeline_flush;
 assign EX_allowin       = !EX_valid || EX_to_MEM_valid && MEM_allowin;
 assign pipeline_flush   = wb_ex || ertn_flush;
@@ -162,7 +167,7 @@ assign EX_to_MEM_bus    = {EX_pc,
                             EX_wdata,
                             EX_mem_size,
                             EX_load_unsigned,
-                            EX_alu_res[1:0],    // 地址最低两位
+                            EX_alu_res[1:0],                // 地址最低两位
                             EX_csr_re,
                             EX_csr_we,
                             EX_csr_num,
@@ -170,7 +175,8 @@ assign EX_to_MEM_bus    = {EX_pc,
                             EX_csr_wvalue,
                             EX_is_ertn,
                             EX_exception_flags,
-                            EX_alu_res          // 完整有效地址随指令传递，供ALE更新BADV
+                            EX_alu_res,                     // 完整有效地址随指令传递，供ALE更新BADV
+                            EX_mem_en && !EX_has_exception  // 正常load/store均等待data_ok
                             };
 
 assign EX_wdata     = (EX_is_rdcntvl || EX_is_rdcntvh) ? EX_cnt_res :
@@ -202,14 +208,16 @@ assign {EX_pc,
         EX_is_rdcntvl,
         EX_is_rdcntvh}    = EX_data;
 
-assign EX_store_mask        = (EX_mem_size == 2'b01) ? (4'b0001 << EX_alu_res[1:0]) :
-                              (EX_mem_size == 2'b10) ? (EX_alu_res[1] ? 4'b1100 : 4'b0011) :
-                              4'b1111;
-assign EX_data_sram_we      = {4{EX_request_allowed}} & EX_mem_we & EX_store_mask; // 屏蔽异常或ertn之后的年轻store
-assign EX_data_sram_wdata   = (EX_mem_size == 2'b01) ? {4{EX_store_data[7:0]}} :
-                              (EX_mem_size == 2'b10) ? {2{EX_store_data[15:0]}} :
+assign EX_store_mask        = (EX_mem_size == 2'b00) ? (4'b0001 << EX_alu_res[1:0])         :
+                              (EX_mem_size == 2'b01) ? (EX_alu_res[1] ? 4'b1100 : 4'b0011)  :
+                               4'b1111;
+assign EX_data_sram_wstrb      = {4{EX_request_allowed}} & EX_mem_we & EX_store_mask; // 屏蔽异常或ertn之后的年轻store
+assign EX_data_sram_wdata   = (EX_mem_size == 2'b00) ? {4{EX_store_data[7:0]}}  :
+                              (EX_mem_size == 2'b01) ? {2{EX_store_data[15:0]}} :
                               EX_store_data;
-assign EX_data_sram_en      = EX_request_allowed && EX_mem_en; // 同时屏蔽年轻load和store请求。
+assign EX_data_sram_wr      = |EX_mem_we;
+assign EX_data_sram_size    = EX_mem_size;
+assign EX_data_sram_req     = EX_request_allowed && EX_mem_en && MEM_allowin; // 同时屏蔽年轻load和store请求。
 assign EX_data_sram_addr    = EX_alu_res;
 alu u_alu(
     .alu_op     (EX_alu_op  ),

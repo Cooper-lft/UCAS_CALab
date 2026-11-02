@@ -5,14 +5,22 @@ module mycpu_top(
     input  wire        resetn,
 
     // inst sram interface
-    output wire        inst_sram_en,
-    output wire [ 3:0] inst_sram_we,
+    output wire        inst_sram_req,
+    output wire        inst_sram_wr,
+    output wire [ 1:0] inst_sram_size,
+    input  wire        inst_sram_addr_ok,
+    input  wire        inst_sram_data_ok,
+    output wire [ 3:0] inst_sram_wstrb,
     output wire [31:0] inst_sram_addr,
     output wire [31:0] inst_sram_wdata,
     input  wire [31:0] inst_sram_rdata,
     // data sram interface
-    output wire        data_sram_en,
-    output wire [ 3:0] data_sram_we,
+    output wire        data_sram_req,
+    output wire        data_sram_wr,
+    output wire [ 1:0] data_sram_size,
+    input  wire        data_sram_addr_ok,
+    input  wire        data_sram_data_ok,
+    output wire [ 3:0] data_sram_wstrb,
     output wire [31:0] data_sram_addr,
     output wire [31:0] data_sram_wdata,
     input  wire [31:0] data_sram_rdata,
@@ -22,6 +30,9 @@ module mycpu_top(
     output wire [ 4:0] debug_wb_rf_wnum,
     output wire [31:0] debug_wb_rf_wdata
 );
+wire inst_req_core, data_req_core;
+assign inst_sram_req = inst_req_core && resetn;
+assign data_sram_req = data_req_core && resetn;
 reg         reset;
 always @(posedge clk) reset <= ~resetn;
 
@@ -74,6 +85,7 @@ csr u_csr (
     .ertn_entry (ertn_entry )
     );
 
+wire        br_stall;
 wire        br_taken;
 wire [31:0] br_target;
 wire        ID_allowin;
@@ -83,19 +95,24 @@ wire         br_taken_cancel;
 IF_stage u_IF_stage (
     .clk            (clk            ),
     .reset          (reset          ),
-    .wb_ex          (wb_ex          ), 
+    .wb_ex          (wb_ex          ),
     .ex_entry       (ex_entry       ),
     .ertn_flush     (ertn_flush     ),
     .ertn_entry     (ertn_entry     ),
+    .br_stall       (br_stall       ),
     .br_taken       (br_taken       ),
     .br_target      (br_target      ),
     .ID_allowin     (ID_allowin     ),
     .IF_to_ID_valid (IF_to_ID_valid ),
+    .inst_sram_addr_ok(inst_sram_addr_ok),
+    .inst_sram_data_ok(inst_sram_data_ok),
+    .inst_sram_wr(inst_sram_wr),
+    .inst_sram_size(inst_sram_size),
     .inst_sram_rdata(inst_sram_rdata),
     .inst_sram_wdata(inst_sram_wdata),
     .inst_sram_addr (inst_sram_addr ),
-    .inst_sram_en   (inst_sram_en   ),
-    .inst_sram_we   (inst_sram_we   ),
+    .inst_sram_req   (inst_req_core   ),
+    .inst_sram_wstrb   (inst_sram_wstrb   ),
     .IF_to_ID_bus   (IF_to_ID_bus   ),
     .br_taken_cancel(br_taken_cancel)
     );
@@ -113,6 +130,8 @@ wire         EX_rf_we;
 wire         load_in_EX;
 wire [ 31:0] EX_wdata_forward;
 
+wire         load_in_MEM;
+wire         ms_forward_ready;
 wire         MEM_valid;
 wire [  4:0] MEM_dest;
 wire         MEM_rf_we;
@@ -136,33 +155,36 @@ ID_stage u_ID_stage (
     .WB_rf_we           (WB_rf_we         ),
     .WB_rf_waddr        (WB_rf_waddr      ),
     .WB_rf_wdata        (WB_rf_wdata      ),
-    
+
     .br_taken           (br_taken         ),
     .br_target          (br_target        ),
-    
+    .br_stall           (br_stall         ),
+
     .EX_valid           (EX_valid         ),
     .EX_dest            (EX_dest          ),
     .EX_rf_we           (EX_rf_we         ),
     .load_in_EX         (load_in_EX       ),
     .csr_in_EX          (csr_in_EX        ),
     .EX_wdata_forward   (EX_wdata_forward ),
-    
+
     .MEM_valid          (MEM_valid        ),
+    .load_in_MEM        (load_in_MEM      ),
+    .ms_forward_ready   (ms_forward_ready ),
     .MEM_dest           (MEM_dest         ),
     .MEM_rf_we          (MEM_rf_we        ),
     .csr_in_MEM         (csr_in_MEM       ),
     .MEM_wdata_forward  (MEM_wdata_forward),
-    
+
     .WB_valid           (WB_valid         ),
-    
+
     .br_taken_cancel    (br_taken_cancel  )
     );
 
 wire         MEM_allowin;
 wire         EX_to_MEM_valid;
 wire [`EX_TO_MEM_BUS_WD-1:0] EX_to_MEM_bus;
-wire         EX_data_sram_en;
-wire [  3:0] EX_data_sram_we;
+wire         EX_data_sram_req;
+wire [  3:0] EX_data_sram_wstrb;
 wire [ 31:0] EX_data_sram_addr;
 wire [ 31:0] EX_data_sram_wdata;
 EX_stage u_EX_stage (
@@ -178,8 +200,11 @@ EX_stage u_EX_stage (
     .EX_allowin         (EX_allowin         ),
     .EX_to_MEM_valid    (EX_to_MEM_valid    ),
     .EX_to_MEM_bus      (EX_to_MEM_bus      ),
-    .EX_data_sram_en    (EX_data_sram_en    ),
-    .EX_data_sram_we    (EX_data_sram_we    ),
+    .EX_data_sram_addr_ok(data_sram_addr_ok),
+    .EX_data_sram_wr(data_sram_wr),
+    .EX_data_sram_size(data_sram_size),
+    .EX_data_sram_req    (EX_data_sram_req    ),
+    .EX_data_sram_wstrb    (EX_data_sram_wstrb    ),
     .EX_data_sram_addr  (EX_data_sram_addr  ),
     .EX_data_sram_wdata (EX_data_sram_wdata ),
     .es_valid           (EX_valid           ),
@@ -190,8 +215,8 @@ EX_stage u_EX_stage (
     .csr_in_EX          (csr_in_EX          ),
     .int_state_pending_EX(int_state_pending_EX)
     );
-assign data_sram_en         = EX_data_sram_en;
-assign data_sram_we         = EX_data_sram_we;
+assign data_req_core         = EX_data_sram_req;
+assign data_sram_wstrb         = EX_data_sram_wstrb;
 assign data_sram_addr       = EX_data_sram_addr;
 assign data_sram_wdata      = EX_data_sram_wdata;
 
@@ -204,16 +229,19 @@ MEM_stage u_MEM_stage (
     .reset                  (reset                  ),
     .wb_ex                  (wb_ex                  ),
     .ertn_flush             (ertn_flush             ),
-    
+
     .EX_to_MEM_valid        (EX_to_MEM_valid        ),
     .WB_allowin             (WB_allowin             ),
     .EX_to_MEM_bus          (EX_to_MEM_bus          ),
+    .MEM_data_sram_data_ok(data_sram_data_ok),
+    .load_in_MEM(load_in_MEM),
+    .ms_forward_ready(ms_forward_ready),
     .MEM_data_sram_rdata    (MEM_data_sram_rdata    ),
-    
+
     .MEM_allowin            (MEM_allowin            ),
     .MEM_to_WB_valid        (MEM_to_WB_valid        ),
     .MEM_to_WB_bus          (MEM_to_WB_bus          ),
-    
+
     .ms_valid               (MEM_valid              ),
     .ms_dest                (MEM_dest               ),
     .ms_rf_we               (MEM_rf_we              ),

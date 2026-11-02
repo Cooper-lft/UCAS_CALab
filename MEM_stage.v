@@ -10,6 +10,9 @@ module MEM_stage (
     input  wire        WB_allowin,
     input  wire [`EX_TO_MEM_BUS_WD-1:0] EX_to_MEM_bus,
     input  wire [31:0] MEM_data_sram_rdata,
+    input  wire        MEM_data_sram_data_ok,
+    output wire        load_in_MEM,         // load指令在MEM级
+    output wire        ms_forward_ready,    // 说明如果ID级要采用MEM级前递的结果，必须等到MEM级准备好才行。如果MEM级有访存，则可能得等拿到rdata后才置起
 
     output wire        MEM_allowin,
     output wire        MEM_to_WB_valid,
@@ -34,7 +37,23 @@ reg        MEM_valid;
 reg [`EX_TO_MEM_BUS_WD-1:0] MEM_data;
 wire        pipeline_flush;
 
-assign MEM_readygo      = 1'b1;
+// 
+wire        MEM_mem_wait;   // 表明是load/store指令，MEM级需要多周期，因为要访存
+reg         mem_done;       // 访存结果拿到了（写操作数据已写入/读操作已拿到rdata），即接收到data_ok信号的下一拍为1
+reg  [31:0] mem_rdata_buf;
+wire [31:0] MEM_read_data;
+assign MEM_read_data = (mem_done) ? mem_rdata_buf : MEM_data_sram_rdata;
+assign MEM_readygo = !MEM_mem_wait || mem_done || MEM_data_sram_data_ok;
+always @(posedge clk) begin
+    if (reset || pipeline_flush || MEM_allowin) begin
+        mem_done <= 1'b0;
+        mem_rdata_buf <= 32'b0;
+    end else if (MEM_valid && MEM_mem_wait && MEM_data_sram_data_ok && !mem_done) begin
+        mem_done <= 1'b1;
+        mem_rdata_buf <= MEM_data_sram_rdata;
+    end
+end
+
 assign MEM_to_WB_valid  = MEM_valid && MEM_readygo && !pipeline_flush;
 assign MEM_allowin      = !MEM_valid || MEM_to_WB_valid && WB_allowin; 
 assign pipeline_flush = wb_ex || ertn_flush;
@@ -57,7 +76,7 @@ end
 wire [31:0] MEM_pc;
 wire        MEM_rf_we;
 wire [ 4:0] MEM_dest;
-wire        MEM_sel_rf_res;
+wire        MEM_sel_rf_res; // when MEM_sel_rf_res == 1, final result is from data_sram(load inst); else from EX state
 wire [31:0] MEM_alu_res;
 wire [31:0] MEM_res;
 wire [ 1:0] MEM_mem_size;
@@ -92,7 +111,8 @@ assign {MEM_pc,
         MEM_csr_wvalue,
         MEM_is_ertn,
         MEM_exception_flags,
-        MEM_vaddr}              = MEM_data;
+        MEM_vaddr,
+        MEM_mem_wait}           = MEM_data;
 
 assign MEM_to_WB_bus        = {MEM_pc,
                               MEM_rf_we,
@@ -106,34 +126,40 @@ assign MEM_to_WB_bus        = {MEM_pc,
                               MEM_is_ertn,
                               MEM_exception_flags,
                               MEM_vaddr};
-                            // when MEM_sel_rf_res == 1, final result is from data_sram(load inst)
-assign MEM_load_byte        = (MEM_addr_low == 2'b00) ? MEM_data_sram_rdata[ 7:0]  :
-                              (MEM_addr_low == 2'b01) ? MEM_data_sram_rdata[15:8]  :
-                              (MEM_addr_low == 2'b10) ? MEM_data_sram_rdata[23:16] :
-                                                        MEM_data_sram_rdata[31:24];
-assign MEM_load_half        = MEM_addr_low[1] ? MEM_data_sram_rdata[31:16] : MEM_data_sram_rdata[15:0];
-assign MEM_load_res         = (MEM_mem_size == 2'b01) ? {{24{!MEM_load_unsigned && MEM_load_byte[7]}}, MEM_load_byte} :  // 字节符号或零扩展。
-                              (MEM_mem_size == 2'b10) ? {{16{!MEM_load_unsigned && MEM_load_half[15]}}, MEM_load_half} : // 半字符号或零扩展。
-                                                        MEM_data_sram_rdata;
+                            
+// 从返回的32位数据中选出本次load要读取的字节或半字，再扩展成32位结果
+// 选取需要的字节数据
+assign MEM_load_byte        = (MEM_addr_low == 2'b00) ? MEM_read_data[ 7:0]  :
+                              (MEM_addr_low == 2'b01) ? MEM_read_data[15:8]  :
+                              (MEM_addr_low == 2'b10) ? MEM_read_data[23:16] :
+                                                        MEM_read_data[31:24];
+// 选取需要的半字数据
+assign MEM_load_half        = MEM_addr_low[1] ? MEM_read_data[31:16] : MEM_read_data[15:0];
+// 拼接得到最终符号或者零扩展后的32位数据
+assign MEM_load_res         = (MEM_mem_size == 2'b00) ? {{24{!MEM_load_unsigned && MEM_load_byte[7]}}, MEM_load_byte} :  // 字节符号或零扩展。
+                              (MEM_mem_size == 2'b01) ? {{16{!MEM_load_unsigned && MEM_load_half[15]}}, MEM_load_half} : // 半字符号或零扩展。
+                                                        MEM_read_data;
 
 assign MEM_res              = (MEM_sel_rf_res) ? MEM_load_res : MEM_alu_res;
 
 // forward
-assign ms_valid             = MEM_valid;
-assign ms_dest              = MEM_dest;
-assign ms_rf_we             = MEM_rf_we && !MEM_has_exception;
-assign MEM_wdata_forward    = MEM_res;
-assign MEM_has_exception    = MEM_exception_flags[`EXC_INT]  |
-                              MEM_exception_flags[`EXC_ADEF] |
-                              MEM_exception_flags[`EXC_INE]  |
-                              MEM_exception_flags[`EXC_BRK]  |
-                              MEM_exception_flags[`EXC_SYS]  |
-                              MEM_exception_flags[`EXC_ALE];
-assign csr_in_MEM           = MEM_valid  && MEM_csr_re  && !MEM_has_exception;
-assign ertn_in_MEM          = MEM_valid  && MEM_is_ertn && !MEM_has_exception;
-assign mem_ex               = MEM_valid  && MEM_has_exception;
+assign ms_valid              = MEM_valid;
+assign ms_dest               = MEM_dest;
+assign ms_rf_we              = MEM_rf_we && !MEM_has_exception;
+assign MEM_wdata_forward     = MEM_res;
+assign MEM_has_exception     = MEM_exception_flags[`EXC_INT]  |
+                               MEM_exception_flags[`EXC_ADEF] |
+                               MEM_exception_flags[`EXC_INE]  |
+                               MEM_exception_flags[`EXC_BRK]  |
+                               MEM_exception_flags[`EXC_SYS]  |
+                               MEM_exception_flags[`EXC_ALE];
+assign csr_in_MEM            = MEM_valid  && MEM_csr_re  && !MEM_has_exception;
+assign ertn_in_MEM           = MEM_valid  && MEM_is_ertn && !MEM_has_exception;
+assign mem_ex                = MEM_valid  && MEM_has_exception;
 assign int_state_pending_MEM = MEM_valid   && !reset       && !MEM_has_exception &&
                               (MEM_is_ertn || (MEM_csr_we  && `CSR_INT_RELATED(MEM_csr_num)));
 
 
+assign load_in_MEM           = MEM_valid && MEM_sel_rf_res && MEM_mem_wait && !MEM_has_exception;
+assign ms_forward_ready      = MEM_to_WB_valid && !MEM_has_exception;
 endmodule
