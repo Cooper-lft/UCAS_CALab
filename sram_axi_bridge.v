@@ -1,4 +1,3 @@
-// 单笔未完成事务；数据访问优先。已接收请求必须完成，不随流水线 flush 撤销。
 module sram_axi_bridge(
     input wire          aclk,
     input wire          aresetn,
@@ -58,95 +57,101 @@ module sram_axi_bridge(
     output wire          bready
 );
 
-localparam IDLE=3'd0, READ_ADDR=3'd1, READ_DATA=3'd2,
-           WRITE_SEND=3'd3, WRITE_RESP=3'd4;
-reg [2:0] state;
-reg [31:0] req_addr_r, req_wdata_r;
-reg [1:0] req_size_r;
-reg [3:0] req_wstrb_r;
-reg req_is_data, aw_sent, w_sent;
-wire take_data = aresetn && state == IDLE && data_sram_req;
-wire take_inst = aresetn && state == IDLE && !data_sram_req && inst_sram_req;
-// addr_ok 表示桥已缓存请求，不要求此时 AXI 已经接收地址。
-assign data_sram_addr_ok = take_data;
-assign inst_sram_addr_ok = take_inst;
-assign arvalid = aresetn && state == READ_ADDR;
-assign arid = req_is_data ? 4'd1 : 4'd0;
-assign araddr = req_addr_r;
+
+reg ar_pending, ar_is_data;// 缓存读地址 来源
+reg inst_busy, data_busy, inst_issued, data_issued;// 取值/读请求，AR握手
+reg [31:0] rd_addr, wr_addr, wr_data;
+reg [1:0] rd_size, wr_size;
+reg [3:0] wr_strb;
+reg wr_busy, aw_sent, w_sent; //是否成功
+wire data_write_ready = aresetn && !data_busy;
+wire data_conflict = wr_busy && data_sram_addr[31:2] == wr_addr[31:2]; //是否在同一个32位字
+wire data_read_ready = aresetn && !ar_pending && !data_busy && !data_conflict;
+assign data_sram_addr_ok = data_sram_wr ? data_write_ready : data_read_ready;
+wire take_write = data_sram_req && data_sram_wr && data_sram_addr_ok; 。// 有req 并且有能力接受，有些请求
+wire take_read_data = data_sram_req && !data_sram_wr && data_sram_addr_ok;
+wire inst_conflict = (wr_busy && inst_sram_addr[31:2] == wr_addr[31:2]) // 缓存写请求冲突
+                   || (take_write && inst_sram_addr[31:2] == data_sram_addr[31:2]); //当前数据请求是写
+assign inst_sram_addr_ok = aresetn && !ar_pending && !inst_busy
+                          && !inst_sram_wr && !inst_conflict && !take_read_data;//没有接收别的读请求
+wire take_read_inst = inst_sram_req && inst_sram_addr_ok;
+// addr_ok 表示可以接收；req && addr_ok 才表示桥接收并缓存请求。
+assign arvalid = aresetn && ar_pending;
+assign arid = ar_is_data ? 4'd1 : 4'd0;
+assign araddr = rd_addr;
+assign arsize = {1'b0,rd_size};
 assign arlen = 8'd0;
-assign arsize = {1'b0,req_size_r};
 assign arburst = 2'b01;
 assign arlock = 2'b0;
 assign arcache = 4'b0;
 assign arprot = 3'b0;
-assign rready = aresetn && state == READ_DATA;
-wire read_done = rvalid && rready && rlast;
-assign inst_sram_data_ok = read_done && !req_is_data;
+wire ar_fire = arvalid && arready;
+assign rready = aresetn && ((rid == 0 && inst_issued) || (rid == 1 && data_issued)); // 请求和结果对应起来。
+wire read_done = rvalid && rready && rlast; //rlast 表示是否最后一拍
+wire inst_done = read_done && rid == 0;
+wire data_done = read_done && rid == 1;
+assign inst_sram_data_ok = inst_done;
 assign inst_sram_rdata = rdata;
 assign data_sram_rdata = rdata;
 // AW 与 W 独立握手；成功后撤销各自 valid，避免重复发送。
-assign awvalid = aresetn && state == WRITE_SEND && !aw_sent;
-assign wvalid = aresetn && state == WRITE_SEND && !w_sent;
+assign awvalid = aresetn && wr_busy && !aw_sent;
+assign wvalid = aresetn && wr_busy && !w_sent;
 assign awid = 4'd1;
-assign awaddr = req_addr_r;
+assign wid = 4'd1;
+assign awaddr = wr_addr;
+assign awsize = {1'b0,wr_size};
 assign awlen = 8'd0;
-assign awsize = {1'b0,req_size_r};
 assign awburst = 2'b01;
 assign awlock = 2'b0;
 assign awcache = 4'b0;
 assign awprot = 3'b0;
-assign wid = 4'd1;
-assign wdata = req_wdata_r;
-assign wstrb = req_wstrb_r;
+assign wdata = wr_data;
+assign wstrb = wr_strb;
 assign wlast = 1'b1;
-wire aw_complete = aw_sent || (awvalid && awready);
-wire w_complete = w_sent || (wvalid && wready);
-assign bready = aresetn && state == WRITE_RESP;
-wire write_done = bvalid && bready;
-assign data_sram_data_ok = (read_done && req_is_data) || write_done;
-
+assign bready = aresetn && wr_busy && aw_sent && w_sent;
+wire write_done = bvalid && bready; // 不需记忆，立即完成
+assign data_sram_data_ok = data_done || write_done; // 数据读或者写完成了
 always @(posedge aclk) begin
     if (!aresetn) begin
-        state <= IDLE;
-        req_addr_r <= 32'b0;
-        req_wdata_r <= 32'b0;
-        req_size_r <= 2'b0;
-        req_wstrb_r <= 4'b0;
-        req_is_data <= 1'b0;
-        aw_sent <= 1'b0;
-        w_sent <= 1'b0;
+        ar_pending <= 0; ar_is_data <= 0;
+        inst_busy <= 0; data_busy <= 0;
+        inst_issued <= 0; data_issued <= 0;
+        rd_addr <= 0; rd_size <= 0;
+        wr_addr <= 0; wr_data <= 0; wr_size <= 0; wr_strb <= 0;
+        wr_busy <= 0; aw_sent <= 0; w_sent <= 0;
     end else begin
-        case (state)
-            IDLE: begin
-                if (take_data || take_inst) begin
-                    req_is_data <= take_data;
-                    req_addr_r <= take_data ? data_sram_addr : inst_sram_addr;
-                    req_size_r <= take_data ? data_sram_size : inst_sram_size;
-                    req_wdata_r <= data_sram_wdata;
-                    req_wstrb_r <= data_sram_wstrb;
-                    aw_sent <= 1'b0;
-                    w_sent <= 1'b0;
-                    state <= (take_data && data_sram_wr) ? WRITE_SEND : READ_ADDR;
-                end
-            end
-            READ_ADDR: if (arvalid && arready) state <= READ_DATA;
-            READ_DATA: if (read_done) state <= IDLE;
-            WRITE_SEND: begin
-                if (awvalid && awready) aw_sent <= 1'b1;
-                if (wvalid && wready) w_sent <= 1'b1;
-                if (aw_complete && w_complete) state <= WRITE_RESP;
-            end
-            WRITE_RESP: if (write_done) state <= IDLE;
-            default: state <= IDLE;
-        endcase
+        if (take_read_inst || take_read_data) begin
+            ar_pending <= 1;
+            ar_is_data <= take_read_data;
+            rd_addr <= take_read_data ? data_sram_addr : inst_sram_addr;
+            rd_size <= take_read_data ? data_sram_size : inst_sram_size;
+        end
+        if (ar_fire) begin
+            ar_pending <= 0;
+            if (ar_is_data) data_issued <= 1;
+            else inst_issued <= 1;
+        end
+        if (take_read_inst) inst_busy <= 1;
+        if (take_read_data || take_write) data_busy <= 1;
+        if (inst_done) begin inst_busy <= 0; inst_issued <= 0; end
+        if (data_done) begin data_busy <= 0; data_issued <= 0; end
+        if (take_write) begin
+            wr_busy <= 1; aw_sent <= 0; w_sent <= 0;
+            wr_addr <= data_sram_addr; wr_data <= data_sram_wdata;
+            wr_size <= data_sram_size; wr_strb <= data_sram_wstrb;
+        end
+        if (awvalid && awready) aw_sent <= 1;
+        if (wvalid && wready) w_sent <= 1; //需记忆，两个必须都到达
+        if (write_done) begin wr_busy <= 0; data_busy <= 0; end
     end
 end
 // 当前实验没有总线错误异常接口；仿真中显式检查响应及事务 ID。
 // synthesis translate_off
 always @(posedge aclk) if (aresetn) begin
-    if (rvalid && rready && (rresp != 2'b00 || rid != arid || !rlast))
+    if (rvalid && (rresp != 0 || !rlast ||
+        !((rid == 0 && inst_issued) || (rid == 1 && data_issued))))
         $fatal(1, "Unexpected AXI read response");
-    if (write_done && (bresp != 2'b00 || bid != awid))
+    if (write_done && (bresp != 0 || bid != 1))
         $fatal(1, "Unexpected AXI write response");
 end
 // synthesis translate_on
