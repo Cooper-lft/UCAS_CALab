@@ -8,6 +8,21 @@ module EX_stage (
     input  wire        ertn_flush,  // 来自WB：清除本级valid及除法控制状态，并禁止访存
     input  wire        ertn_in_MEM, // MEM中有有效ertn，禁止EX年轻指令发出访存或除法请求
 
+    input  wire        wb_refetch,           // WB重取清空
+    input  wire        refetch_in_MEM,       // MEM已有重取记录，禁止年轻指令产生执行效果
+    input  wire        tlbsrch_pending_MEM,  // MEM将写ASID/TLBEHI或执行TLBRD
+    input  wire        tlbsrch_pending_WB,   // WB更新尚未在时钟沿生效
+    input  wire [18:0] csr_tlbehi_vppn,      // TLBSRCH使用的虚双页号
+    input  wire [ 9:0] csr_asid,             // 当前地址空间标识
+    output wire [18:0] s1_vppn,              // 访存、TLBSRCH和INVTLB复用查找端口1
+    output wire        s1_va_bit12,
+    output wire [ 9:0] s1_asid,
+    input  wire        s1_found,
+    input  wire [`TLB_IDX_WD-1:0] s1_index,
+    output wire        invtlb_valid,        // 仅本条有效INVTLB离开EX时无效化
+    output wire [ 4:0] invtlb_op,
+    output wire        mmu_state_pending_EX,
+
     input  wire [`ID_TO_EX_BUS_WD-1:0] ID_to_EX_bus,
     input  wire         ID_to_EX_valid,
     input  wire         MEM_allowin,
@@ -38,7 +53,7 @@ module EX_stage (
 wire        EX_readygo;    
 reg         EX_valid;
 reg [`ID_TO_EX_BUS_WD-1:0] EX_data;
-wire        pipeline_flush; // 异常与ertn统一清空
+wire        pipeline_flush; // 异常、ertn与重取统一清空
 
 // 除法
 reg         div_done;
@@ -113,6 +128,11 @@ wire        EX_is_rdcntvh;
 reg  [63:0] timer_64;           // 独立递增计时器，复位为0，流水停顿和异常清空不影响计时
 wire [31:0] EX_cnt_res;         // 计时器高低32位选择结果
 
+wire [`TLB_OP_WD-1:0] EX_tlb_op;
+wire [4:0]  EX_invtlb_op;
+wire        EX_refetch;
+wire        EX_tlbsrch_hazard;
+
 // 教材7.4：使用流水线时钟计时，每拍加1；不受TCFG、TICLR或流水级valid控制。
 always @(posedge clk) begin
     if (reset)
@@ -133,17 +153,19 @@ assign EX_has_exception = EX_exception_flags[`EXC_INT]  |
                           EX_exception_flags[`EXC_BRK]  |
                           EX_exception_flags[`EXC_SYS]  |
                           EX_exception_flags[`EXC_ALE];
-// EX级存在任意异常（含当拍ALE）、MEM级存在异常或ertn、WB级存在异常或ertn均禁止EX级向数据RAM发出请求。
-assign EX_request_allowed = EX_valid && !reset && !EX_has_exception && !mem_ex && !ertn_in_MEM && !pipeline_flush;
+// EX自身有异常或重取标记、MEM有异常/ertn/重取记录、WB正在清空时，禁止EX访存、除法或INVTLB。
+assign EX_request_allowed = EX_valid && !reset && !EX_has_exception && !EX_refetch &&
+                            !mem_ex && !ertn_in_MEM && !refetch_in_MEM && !pipeline_flush;
 
 // EX_readygo置1，要不然是非除法指令，要不然是除法指令且结果已经拿到下，下一拍就能送入MEM级(div_result_valid)或者EX级中有除法器结果的缓存（div_done）
 // 被标记中断的除法不启动IP，也不能等待除法结果；异常记录直接向WB传递。
-assign EX_readygo       = EX_has_exception ||
-                          (EX_mem_en ? (EX_data_sram_req && EX_data_sram_addr_ok) :
-                           (!EX_is_div || div_done || div_result_valid));
+assign EX_readygo       = EX_has_exception || EX_refetch ||
+                          (!EX_tlbsrch_hazard &&
+                           (EX_mem_en ? (EX_data_sram_req && EX_data_sram_addr_ok) :
+                            (!EX_is_div || div_done || div_result_valid)));
 assign EX_to_MEM_valid  = EX_valid && EX_readygo && !pipeline_flush;
 assign EX_allowin       = !EX_valid || EX_to_MEM_valid && MEM_allowin;
-assign pipeline_flush   = wb_ex || ertn_flush;
+assign pipeline_flush   = wb_ex || ertn_flush || wb_refetch;
 always @(posedge clk) begin
     if (reset || pipeline_flush) begin
         EX_valid <= 1'b0;
@@ -176,7 +198,11 @@ assign EX_to_MEM_bus    = {EX_pc,
                             EX_is_ertn,
                             EX_exception_flags,
                             EX_alu_res,                     // 完整有效地址随指令传递，供ALE更新BADV
-                            EX_mem_en && !EX_has_exception  // 正常load/store均等待data_ok
+                            EX_mem_en && !EX_has_exception, // 正常load/store均等待data_ok
+                            EX_tlb_op,
+                            s1_found,
+                            s1_index,
+                            EX_refetch
                             };
 
 assign EX_wdata     = (EX_is_rdcntvl || EX_is_rdcntvh) ? EX_cnt_res :
@@ -206,12 +232,16 @@ assign {EX_pc,
         EX_is_ertn,
         EX_exception_flags_in,
         EX_is_rdcntvl,
-        EX_is_rdcntvh}    = EX_data;
+        EX_is_rdcntvh,
+        EX_tlb_op,
+        EX_invtlb_op,
+        EX_refetch}    = EX_data;
+
 
 assign EX_store_mask        = (EX_mem_size == 2'b00) ? (4'b0001 << EX_alu_res[1:0])         :
                               (EX_mem_size == 2'b01) ? (EX_alu_res[1] ? 4'b1100 : 4'b0011)  :
                                4'b1111;
-assign EX_data_sram_wstrb      = {4{EX_request_allowed}} & EX_mem_we & EX_store_mask; // 屏蔽异常或ertn之后的年轻store
+assign EX_data_sram_wstrb      = {4{EX_request_allowed}} & EX_mem_we & EX_store_mask; // 屏蔽异常或ertn或重取之后的年轻store
 assign EX_data_sram_wdata   = (EX_mem_size == 2'b00) ? {4{EX_store_data[7:0]}}  :
                               (EX_mem_size == 2'b01) ? {2{EX_store_data[15:0]}} :
                               EX_store_data;
@@ -227,18 +257,31 @@ alu u_alu(
     );
 
 assign  es_valid    = EX_valid;
-assign  es_rf_we    = EX_rf_we && !EX_has_exception;
+assign  es_rf_we    = EX_rf_we && !EX_has_exception && !EX_refetch;
 assign  es_dest     = EX_dest;
 
 // 向ID报告结果尚未就绪的指令：load要等MEM，CSR和复用CSR读通路的rdcntid要等WB。
 // 根据指令属性判断load，避免将是否允许发出访存请求混入类型判断。
-assign  load_in_EX          = EX_valid && EX_sel_rf_res && !EX_has_exception;
+assign  load_in_EX          = EX_valid && EX_sel_rf_res && !EX_has_exception && !EX_refetch;
 assign  EX_wdata_forward    = EX_wdata;
-assign  csr_in_EX           = EX_valid && EX_csr_re && !EX_has_exception;
+assign  csr_in_EX           = EX_valid && EX_csr_re && !EX_has_exception && !EX_refetch;
 // 只有写CRMD、ECFG、ESTAT、TCFG、TICLR，或执行ertn，才可能改变ID判断中断所用的状态。
 // 普通CSR读不修改状态；ERA/PRMD的写入也不直接影响has_int，因此不触发这里的等待。
-assign int_state_pending_EX = EX_valid && !reset && !EX_has_exception &&
+assign int_state_pending_EX = EX_valid && !reset && !EX_has_exception && !EX_refetch &&
                               (EX_is_ertn || (EX_csr_we && `CSR_INT_RELATED(EX_csr_num)));
+
+// TLBSRCH只在CSR写入生效之后查询；停顿时不将旧查询结果送入MEM。
+assign EX_tlbsrch_hazard = EX_tlb_op[`TLB_SRCH] && (tlbsrch_pending_MEM || tlbsrch_pending_WB);
+assign s1_vppn     = EX_tlb_op[`TLB_INV]  ? EX_alu_src2[31:13] :
+                     EX_tlb_op[`TLB_SRCH] ? csr_tlbehi_vppn : EX_alu_res[31:13];
+assign s1_va_bit12 = EX_tlb_op[`TLB_INV] ? EX_alu_src2[12] : EX_alu_res[12];
+assign s1_asid     = EX_tlb_op[`TLB_INV] ? EX_alu_src1[9:0] : csr_asid;
+assign invtlb_op   = EX_invtlb_op;
+assign invtlb_valid = EX_tlb_op[`TLB_INV] && EX_request_allowed && EX_to_MEM_valid && MEM_allowin;
+// 生产者自身正常执行，只有它后面的指令才由ID附加重取标记。
+assign mmu_state_pending_EX = EX_valid && !reset && !pipeline_flush && !EX_has_exception && !EX_refetch &&
+                              (EX_tlb_op[`TLB_RD] || EX_tlb_op[`TLB_WR] || EX_tlb_op[`TLB_FILL] ||
+                               EX_tlb_op[`TLB_INV] || (EX_csr_we && `CSR_MMU_RELATED(EX_csr_num)));
 
 // 除法器：
 // 本条指令已带异常，或前面的指令将触发异常/ertn返回时，不向除法器发送新的操作数。

@@ -5,6 +5,10 @@ module ID_stage (
     input  wire        reset,
     input  wire        wb_ex,       // WB异常提交，优先清空本级年轻指令
     input  wire        ertn_flush,  // 来自WB：ertn本拍生效，取消ID中的年轻指令
+    input  wire        wb_refetch,            // WB统一清空带重取标记的旧路径
+    input  wire        mmu_state_pending_EX,  // EX中的较老指令将修改TLB或取指相关CSR
+    input  wire        mmu_state_pending_MEM, // MEM中的修改尚未完成
+    input  wire        mmu_state_pending_WB,  // WB本拍结束后生效，年轻指令仍需重取
     input  wire        has_int,     // 当前有需要响应的中断，从csr.v中接入
     // 以下三个信号表示：前面的CSR写指令或ertn将改变中断使能/状态，但修改尚未生效。 这里涉及RAW数据相关，所以阻塞ID级指令直到写者退出流水线
     // ID必须等它们在WB完成更新后再判断中断；若ertn在WB生效，ID中的旧路径指令会被取消。
@@ -55,8 +59,13 @@ module ID_stage (
 wire        ID_readygo;
 reg [`IF_TO_ID_BUS_WD-1:0] ID_data; // from IF
 reg         ID_valid;
-wire        pipeline_flush;         // 异常提交和ertn返回共用清空控制。
+wire        pipeline_flush;         // 异常提交、ertn返回和重取共用清空控制。
 
+wire        ID_refetch;       // 当前指令只能作为重取记录向WB传递
+reg         refetch_pending;  // 一旦发现MMU修改，持续标记年轻指令直到WB重取清空
+wire        mmu_state_pending;
+wire [`TLB_OP_WD-1:0] ID_tlb_op;
+wire [4:0]  ID_invtlb_op;
 wire        data_hazard;
 wire        mem_load_hazard;
 wire        csr_hazard;   // ID需要EX/MEM中CSR指令将写回的通用寄存器值，必须等待WB
@@ -84,11 +93,21 @@ assign ID_allowin       = !ID_valid || ID_readygo && EX_allowin;
 // 已发现异常的指令不需要正常操作数，可以不等通用寄存器结果；但仍需等待中断状态更新，
 // 因为更新后的状态决定它是否应被标记为优先级更高的INT异常。
 assign ID_readygo       = !reset && !pipeline_flush && !int_state_hazard &&
-                          (ID_has_exception || (!data_hazard && !mem_load_hazard && !br_block && !csr_hazard));
-assign pipeline_flush   = wb_ex || ertn_flush;
+                          (ID_refetch || ID_has_exception || (!data_hazard && !mem_load_hazard && !br_block && !csr_hazard));
+assign pipeline_flush   = wb_ex || ertn_flush || wb_refetch;
 assign ID_to_EX_valid   = ID_valid && ID_readygo;
 assign int_state_hazard = ID_valid && (int_state_pending_EX ||
                                       int_state_pending_MEM || int_state_pending_WB);
+// 不能只观察当前拍的生产者：IF可能还在等响应，或ID仍在停顿，修改指令已离开WB。
+// 用保持位覆盖这段时间；最早的年轻指令到WB后，按它自己的PC重新取指。
+assign mmu_state_pending = mmu_state_pending_EX || mmu_state_pending_MEM || mmu_state_pending_WB;
+assign ID_refetch = refetch_pending || mmu_state_pending; 
+always @(posedge clk) begin
+    if (reset || pipeline_flush)
+        refetch_pending <= 1'b0; 
+    else if (mmu_state_pending) 
+        refetch_pending <= 1'b1; 
+end
 // 每拍根据当前has_int重新判断；只有ID指令被EX接收时，才保存它的INT标记。
 // 停顿期间不保存先前的判断结果，以免CSR已经更新，指令却仍带着按旧状态生成的中断标记。
 assign ID_interrupt = ID_valid && has_int && !int_state_hazard && !pipeline_flush && !reset;
@@ -167,7 +186,10 @@ assign ID_to_EX_bus = {ID_pc,
                        ID_is_ertn,
                        ID_exception_flags,
                        ID_is_rdcntvl,
-                       ID_is_rdcntvh};
+                       ID_is_rdcntvh,
+                       ID_tlb_op,
+                       ID_invtlb_op,
+                       ID_refetch}; 
 
 
 // decode
@@ -258,6 +280,12 @@ wire        inst_break;
 wire        inst_rdcntvl_w;
 wire        inst_rdcntvh_w;
 wire        inst_rdcntid;
+wire        inst_tlbsrch;
+wire        inst_tlbrd;
+wire        inst_tlbwr;
+wire        inst_tlbfill;
+wire        inst_invtlb; 
+wire        inst_tlb;
 wire        inst_known;     // 当前真正实现的指令集合，包含三条rdcnt指令
 wire        inst_ine;
 
@@ -391,6 +419,17 @@ assign inst_rdcntvl_w = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h0] 
 assign inst_rdcntvh_w = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h0] & op_19_15_d[5'h00] & (rk == 5'h19) & (rj == 5'b0);
 assign inst_rdcntid   = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h0] & op_19_15_d[5'h00] & (rk == 5'h18) & (rd == 5'b0) & (rj != 5'b0);
 
+// INVTLB低5位是op，7~31属于保留编码，按原有INE异常路径处理。
+assign inst_tlbsrch = (inst == `INST_TLBSRCH);
+assign inst_tlbrd   = (inst == `INST_TLBRD);
+assign inst_tlbwr   = (inst == `INST_TLBWR);
+assign inst_tlbfill = (inst == `INST_TLBFILL);
+assign inst_invtlb = (inst[31:15] == `INVTLB_OPCODE) && (rd <= 5'd6);
+assign inst_tlb    = inst_tlbsrch | inst_tlbrd | inst_tlbwr | inst_tlbfill | inst_invtlb;
+assign ID_tlb_op   = {`TLB_OP_WD{!ID_has_exception && !ID_refetch}} &
+                     {inst_tlbsrch, inst_tlbrd, inst_tlbwr, inst_tlbfill, inst_invtlb};
+assign ID_invtlb_op = rd;
+
 assign inst_known   = inst_add_w     | inst_sub_w     | inst_slt         | inst_sltu     |
                       inst_nor       | inst_and       | inst_or          | inst_xor      |
                       inst_slli_w    | inst_srli_w    | inst_srai_w      | inst_addi_w   |
@@ -400,11 +439,12 @@ assign inst_known   = inst_add_w     | inst_sub_w     | inst_slt         | inst_
                       inst_div_w     | inst_div_wu    | inst_mod_w       | inst_mod_wu   |
                       inst_load      | inst_store     | inst_cond_branch | inst_jirl     | inst_b     | inst_bl      |
                       inst_csr       | inst_ertn      | inst_syscall     | inst_break    |
-                      inst_rdcntvl_w | inst_rdcntvh_w | inst_rdcntid;
+                      inst_rdcntvl_w | inst_rdcntvh_w | inst_rdcntid     | inst_tlb;
 assign inst_ine     = !inst_known;
 // 这里只附加异常信息，真正报告在WB。ADEF对应的RAM数据可无意义，不能据此正常执行。
 // INT优先于ADEF；ID的INE/BRK/SYS互斥，ALE留给EX检测。
-assign ID_exception_flags = {ID_interrupt, ID_adef, inst_ine, inst_break, inst_syscall, 1'b0};
+assign ID_exception_flags = ID_refetch ? {`EXCEPTION_BUS_WD{1'b0}} :
+                            {ID_interrupt, ID_adef, inst_ine, inst_break, inst_syscall, 1'b0};
 assign ID_has_exception = ID_exception_flags[`EXC_INT]  |
                           ID_exception_flags[`EXC_ADEF] |
                           ID_exception_flags[`EXC_INE]  |
@@ -412,15 +452,15 @@ assign ID_has_exception = ID_exception_flags[`EXC_INT]  |
                           ID_exception_flags[`EXC_SYS]  |
                           ID_exception_flags[`EXC_ALE];
 
-assign ID_csr_re     = (inst_csr | inst_rdcntid) && !ID_has_exception;  // rdcntid复用WB读CSR的通路
-assign ID_csr_we     = (inst_csrwr | inst_csrxchg) && !ID_has_exception;
+assign ID_csr_re     = (inst_csr | inst_rdcntid) && !ID_has_exception && !ID_refetch;  // rdcntid复用WB读CSR的通路
+assign ID_csr_we     = (inst_csrwr | inst_csrxchg) && !ID_has_exception && !ID_refetch;
 assign ID_csr_num    = inst_rdcntid ? `CSR_TID : inst[23:10];           // 计时器编号来自TID
 // 仅CSR写指令使用掩码/写入值；其余指令无需将这些字段置零，由WB的csr_we屏蔽。
 assign ID_csr_wmask  = inst_csrxchg ? rj_value : 32'hffffffff;
 assign ID_csr_wvalue = rkd_value;
-assign ID_is_ertn    = inst_ertn && !ID_has_exception;
-assign ID_is_rdcntvl = inst_rdcntvl_w && !ID_has_exception;
-assign ID_is_rdcntvh = inst_rdcntvh_w && !ID_has_exception;
+assign ID_is_ertn    = inst_ertn && !ID_has_exception && !ID_refetch;
+assign ID_is_rdcntvl = inst_rdcntvl_w && !ID_has_exception && !ID_refetch;
+assign ID_is_rdcntvh = inst_rdcntvh_w && !ID_has_exception && !ID_refetch;
 
 assign inst_cond_branch = inst_beq  | inst_bne  | inst_blt  | inst_bge   | inst_bltu  | inst_bgeu;
 assign inst_store       = inst_st_w | inst_st_b | inst_st_h;
@@ -488,12 +528,12 @@ assign ID_sel_rf_res    = inst_load;
 assign dst_is_r1        = inst_bl;
 
 // 涉及寄存器堆写操作
-assign gr_we            = ~inst_store & ~inst_cond_branch & ~inst_b & ~inst_ertn & ~inst_syscall & ~inst_break & ~inst_ine;
+assign gr_we            = ~inst_store & ~inst_cond_branch & ~inst_b & ~inst_ertn & ~inst_syscall & ~inst_break & ~inst_ine & ~inst_tlb;
 assign mem_we           = inst_store;
 assign ID_dest          = dst_is_r1    ? 5'd1 :
                           inst_rdcntid ? rj   :
                                          rd   ;    // rdcntid写rj，其余rdcnt指令写rd
-assign ID_rf_we         = gr_we && ID_valid && !ID_has_exception;
+assign ID_rf_we         = gr_we && ID_valid && !ID_has_exception && !ID_refetch;
 
 assign rf_raddr1 = rj;
 assign rf_raddr2 = src_reg_is_rd ? rd :rk;
@@ -521,9 +561,9 @@ assign br_taken  = (   inst_beq  &&  rj_eq_rd
                     || inst_jirl
                     || inst_bl
                     || inst_b
-                   ) && ID_valid && ID_readygo && EX_allowin && !ID_has_exception; // 只有正常指令有效发射时才能改变取指PC；中断标记同样禁止跳转
+                   ) && ID_valid && ID_readygo && EX_allowin && !ID_has_exception && !ID_refetch; // 只有正常指令有效发射时才能改变取指PC；中断标记同样禁止跳转
 // 如果ID级目标地址还没有计算完（因为需要load指令在MEM级的前递，但数据还没到CPU时），需要告诉pre-IF级，让其暂停发请求）
-assign br_stall = ID_valid && !ID_has_exception &&
+assign br_stall = ID_valid && !ID_has_exception && !ID_refetch &&
                   (inst_cond_branch || inst_jirl || inst_b || inst_bl) &&
                   !(ID_readygo && EX_allowin);
 // ID级如果需要MEM级的load指令前递的结果，就必须阻塞直到MEM级的data RAM将数据传到MEM级(..._data_ok)
@@ -532,7 +572,7 @@ assign mem_load_hazard = ID_valid && load_in_MEM && !ms_forward_ready && (MEM_de
 // ID级计算的分支指令目标地址
 assign br_target = (inst_cond_branch || inst_bl || inst_b) ? (ID_pc + br_offs) :
                                                    /*inst_jirl*/ (rj_value_wb + jirl_offs);
-// 复用原有MEM,WB前递通路，涉及前递的跳转指令的寄存器值只用MEM,WB级前递结果和寄存器堆的结果，不用EX级结果，避免时序违例
+// 复用原有WB前递通路，涉及前递的跳转指令的寄存器值只用WB级前递结果和寄存器堆的结果，不用EX级、MEM级结果，避免时序违例
 // 在上述方案上进一步去掉MEM前递，分支比较和jirl目标只选择WB结果或寄存器堆。
 assign rj_value_wb  = WB_forward_src1 ? WB_wdata_forward : rf_rdata1;
 assign rkd_value_wb = WB_forward_src2 ? WB_wdata_forward : rf_rdata2;
@@ -541,8 +581,8 @@ assign ID_alu_src1 = (src1_is_pc) ? ID_pc[31:0] :
                      (src1_is_0 ) ? 32'b0 : rj_value;
 assign ID_alu_src2 = (src2_is_imm)? imm   : rkd_value;
 
-assign ID_data_sram_we      = {4{mem_we && ID_valid && !ID_has_exception}};
-assign ID_data_sram_en      = ID_valid && (inst_store || inst_load) && !ID_has_exception;
+assign ID_data_sram_we      = {4{mem_we && ID_valid && !ID_has_exception && !ID_refetch}};
+assign ID_data_sram_en      = ID_valid && (inst_store || inst_load) && !ID_has_exception && !ID_refetch;
 assign ID_data_sram_wdata   = rkd_value;
 
 assign ID_mem_size          = (inst_ld_b | inst_ld_bu | inst_st_b) ? 2'b00 :
@@ -623,7 +663,8 @@ assign rj_used = inst_add_w         |
                  inst_mul           |
                  inst_mulh          |
                  inst_mulhu         |
-                 inst_csrxchg;
+                 inst_csrxchg       |
+                 inst_invtlb;
 
 assign rk_used = inst_add_w  |
                  inst_sub_w  |
@@ -642,8 +683,9 @@ assign rk_used = inst_add_w  |
                  inst_mod_wu |
                  inst_mul    |
                  inst_mulh   |
-                 inst_mulhu;
-
+                 inst_mulhu  |
+                 inst_invtlb;
+                 
 assign rd_used = inst_store | inst_cond_branch | inst_csrwr | inst_csrxchg;
 
 // CSR的真实返回值到WB才可用，禁止将其EX/MEM阶段的ALU输出当作有效前递值。

@@ -63,6 +63,58 @@ wire        csr_in_EX;              // CSR返回值尚未就绪，相关的ID指
 wire        csr_in_MEM;             // CSR仍需等到WB才能提供返回值
 wire        ertn_in_MEM;            // MEM -> EX：禁止年轻访存或除法请求，等待WB统一清空
 
+// TLB维护指令与CSR的连接
+wire        wb_refetch;
+wire        refetch_in_MEM;
+wire        mmu_state_pending_EX;
+wire        mmu_state_pending_MEM;
+wire        mmu_state_pending_WB;
+wire        tlbsrch_pending_MEM;
+wire        tlbsrch_pending_WB; 
+wire        tlbsrch_we;
+wire        tlbsrch_found;
+wire [`TLB_IDX_WD-1:0] tlbsrch_index;
+wire        tlbrd_we;
+wire        tlbwr_we;
+wire        tlbfill_we;
+wire        invtlb_valid;
+wire [4:0]  invtlb_op; 
+wire [18:0] csr_tlbehi_vppn;
+wire [9:0]  csr_asid;
+wire [`TLB_IDX_WD-1:0] csr_tlbidx_index;
+wire [5:0]  csr_tlbidx_ps;
+wire [31:0] csr_tlbelo0;
+wire [31:0] csr_tlbelo1;
+wire        tlb_w_e; 
+wire [18:0] s1_vppn;
+wire        s1_va_bit12;
+wire [9:0]  s1_asid;
+wire        s1_found; 
+wire [`TLB_IDX_WD-1:0] s1_index;
+wire        r_e; 
+wire [18:0] r_vppn;
+wire [5:0]  r_ps;
+wire [9:0]  r_asid;
+wire        r_g;
+wire [19:0] r_ppn0;
+wire [1:0]  r_plv0;
+wire [1:0]  r_mat0;
+wire        r_d0;
+wire        r_v0;
+wire [19:0] r_ppn1;
+wire [1:0]  r_plv1;
+wire [1:0]  r_mat1;
+wire        r_d1;
+wire        r_v1;
+// 自由运行的LFSR为TLBFILL提供硬件伪随机替换索引，低4位覆盖16项。
+reg [15:0] tlb_random;
+always @(posedge clk) begin
+    if (reset)
+        tlb_random <= 16'h0001;
+    else
+        tlb_random <= {tlb_random[14:0], tlb_random[15] ^ tlb_random[13] ^ tlb_random[12] ^ tlb_random[10]};
+end
+
 csr u_csr (
     .clk        (clk        ),
     .reset      (reset      ),
@@ -82,8 +134,55 @@ csr u_csr (
     .wb_esubcode(wb_esubcode),
     .ex_entry   (ex_entry   ),
     .ertn_flush (ertn_flush ),
-    .ertn_entry (ertn_entry )
+    .ertn_entry (ertn_entry ),
+    .tlbsrch_we (tlbsrch_we ),
+    .tlbsrch_found(tlbsrch_found),
+    .tlbsrch_index(tlbsrch_index),
+    .tlbrd_we(tlbrd_we),
+    .r_e(r_e),
+    .r_vppn(r_vppn),
+    .r_ps(r_ps),
+    .r_asid(r_asid),
+    .r_g(r_g),
+    .r_ppn0(r_ppn0), .r_plv0(r_plv0), .r_mat0(r_mat0), .r_d0(r_d0), .r_v0(r_v0),
+    .r_ppn1(r_ppn1), .r_plv1(r_plv1), .r_mat1(r_mat1), .r_d1(r_d1), .r_v1(r_v1),
+    .csr_tlbidx_index(csr_tlbidx_index),
+    .csr_tlbidx_ps(csr_tlbidx_ps),
+    .csr_tlbehi_vppn(csr_tlbehi_vppn),
+    .csr_asid(csr_asid),
+    .csr_tlbelo0(csr_tlbelo0),
+    .csr_tlbelo1(csr_tlbelo1),
+    .tlb_w_e(tlb_w_e)
     );
+
+// 取指查找地址取实际请求PC，访存端口1由EX在普通访存/TLBSRCH/INVTLB之间选择。
+tlb #(.TLBNUM(`TLBNUM)) u_tlb (
+    .clk(clk),
+    .s0_vppn(inst_sram_addr[31:13]),
+    .s0_va_bit12(inst_sram_addr[12]),
+    .s0_asid(csr_asid),
+    .s0_found(), .s0_index(), .s0_ppn(), .s0_ps(), .s0_plv(), .s0_mat(), .s0_d(), .s0_v(),
+    .s1_vppn(s1_vppn),
+    .s1_va_bit12(s1_va_bit12),
+    .s1_asid(s1_asid),
+    .s1_found(s1_found), .s1_index(s1_index),
+    .s1_ppn(), .s1_ps(), .s1_plv(), .s1_mat(), .s1_d(), .s1_v(),
+    .invtlb_valid(invtlb_valid),
+    .invtlb_op(invtlb_op),
+    .we(tlbwr_we || tlbfill_we),
+    .w_index(tlbfill_we ? tlb_random[`TLB_IDX_WD-1:0] : csr_tlbidx_index),
+    .w_e(tlb_w_e),
+    .w_vppn(csr_tlbehi_vppn), .w_ps(csr_tlbidx_ps), .w_asid(csr_asid),
+    .w_g(csr_tlbelo0[6] && csr_tlbelo1[6]),
+    .w_ppn0(csr_tlbelo0[27:8]), .w_plv0(csr_tlbelo0[3:2]), .w_mat0(csr_tlbelo0[5:4]),
+    .w_d0(csr_tlbelo0[1]), .w_v0(csr_tlbelo0[0]),
+    .w_ppn1(csr_tlbelo1[27:8]), .w_plv1(csr_tlbelo1[3:2]), .w_mat1(csr_tlbelo1[5:4]),
+    .w_d1(csr_tlbelo1[1]), .w_v1(csr_tlbelo1[0]),
+    .r_index(csr_tlbidx_index),
+    .r_e(r_e), .r_vppn(r_vppn), .r_ps(r_ps), .r_asid(r_asid), .r_g(r_g), 
+    .r_ppn0(r_ppn0), .r_plv0(r_plv0), .r_mat0(r_mat0), .r_d0(r_d0), .r_v0(r_v0),
+    .r_ppn1(r_ppn1), .r_plv1(r_plv1), .r_mat1(r_mat1), .r_d1(r_d1), .r_v1(r_v1)
+);
 
 wire        br_stall;
 wire        br_taken;
@@ -93,6 +192,8 @@ wire        IF_to_ID_valid;
 wire [`IF_TO_ID_BUS_WD-1:0] IF_to_ID_bus;
 wire         br_taken_cancel;
 IF_stage u_IF_stage (
+    .wb_refetch     (wb_refetch     ),
+    .refetch_pc     (WB_pc          ),
     .clk            (clk            ),
     .reset          (reset          ),
     .wb_ex          (wb_ex          ),
@@ -138,6 +239,11 @@ wire         MEM_rf_we;
 wire [ 31:0] MEM_wdata_forward;
 wire         WB_valid;
 ID_stage u_ID_stage (
+    .wb_refetch         (wb_refetch       ),
+    .mmu_state_pending_EX(mmu_state_pending_EX),
+    .mmu_state_pending_MEM(mmu_state_pending_MEM), 
+    .mmu_state_pending_WB(mmu_state_pending_WB),
+
     .clk                (clk              ),
     .reset              (reset            ),
     .wb_ex              (wb_ex            ),
@@ -188,6 +294,21 @@ wire [  3:0] EX_data_sram_wstrb;
 wire [ 31:0] EX_data_sram_addr;
 wire [ 31:0] EX_data_sram_wdata;
 EX_stage u_EX_stage (
+    .wb_refetch         (wb_refetch         ),
+    .refetch_in_MEM     (refetch_in_MEM     ),
+    .tlbsrch_pending_MEM(tlbsrch_pending_MEM),
+    .tlbsrch_pending_WB (tlbsrch_pending_WB ),
+    .csr_tlbehi_vppn    (csr_tlbehi_vppn    ),
+    .csr_asid           (csr_asid           ),
+    .s1_vppn            (s1_vppn            ),
+    .s1_va_bit12        (s1_va_bit12        ),
+    .s1_asid            (s1_asid            ),
+    .s1_found           (s1_found           ), 
+    .s1_index           (s1_index           ),
+    .invtlb_valid       (invtlb_valid       ), 
+    .invtlb_op          (invtlb_op          ),
+    .mmu_state_pending_EX(mmu_state_pending_EX),
+
     .clk                (clk                ),
     .reset              (reset              ),
     .wb_ex              (wb_ex              ),
@@ -200,11 +321,11 @@ EX_stage u_EX_stage (
     .EX_allowin         (EX_allowin         ),
     .EX_to_MEM_valid    (EX_to_MEM_valid    ),
     .EX_to_MEM_bus      (EX_to_MEM_bus      ),
-    .EX_data_sram_addr_ok(data_sram_addr_ok),
-    .EX_data_sram_wr(data_sram_wr),
-    .EX_data_sram_size(data_sram_size),
-    .EX_data_sram_req    (EX_data_sram_req    ),
-    .EX_data_sram_wstrb    (EX_data_sram_wstrb    ),
+    .EX_data_sram_addr_ok(data_sram_addr_ok ),
+    .EX_data_sram_wr    (data_sram_wr       ),
+    .EX_data_sram_size  (data_sram_size     ),
+    .EX_data_sram_req   (EX_data_sram_req   ),
+    .EX_data_sram_wstrb (EX_data_sram_wstrb ),
     .EX_data_sram_addr  (EX_data_sram_addr  ),
     .EX_data_sram_wdata (EX_data_sram_wdata ),
     .es_valid           (EX_valid           ),
@@ -225,6 +346,11 @@ wire [31:0] MEM_data_sram_rdata;
 wire        MEM_to_WB_valid;
 wire [`MEM_TO_WB_BUS_WD-1:0] MEM_to_WB_bus;
 MEM_stage u_MEM_stage (
+    .wb_refetch             (wb_refetch             ),
+    .refetch_in_MEM         (refetch_in_MEM         ),
+    .mmu_state_pending_MEM  (mmu_state_pending_MEM  ),
+    .tlbsrch_pending_MEM    (tlbsrch_pending_MEM    ),
+
     .clk                    (clk                    ),
     .reset                  (reset                  ),
     .wb_ex                  (wb_ex                  ),
@@ -249,13 +375,23 @@ MEM_stage u_MEM_stage (
     .csr_in_MEM             (csr_in_MEM             ),
     .ertn_in_MEM            (ertn_in_MEM            ),
     .mem_ex                 (mem_ex                 ),
-    .int_state_pending_MEM   (int_state_pending_MEM  )
+    .int_state_pending_MEM  (int_state_pending_MEM  )
     );
 assign MEM_data_sram_rdata  = data_sram_rdata;
 
 wire [ 4:0] WB_dest;
 wire [31:0] WB_res;
 WB_stage u_WB_stage (
+    .wb_refetch             (wb_refetch             ),
+    .mmu_state_pending_WB   (mmu_state_pending_WB   ),
+    .tlbsrch_pending_WB     (tlbsrch_pending_WB     ),
+    .tlbsrch_we             (tlbsrch_we             ),
+    .tlbsrch_found          (tlbsrch_found          ),
+    .tlbsrch_index          (tlbsrch_index          ),
+    .tlbrd_we               (tlbrd_we               ),
+    .tlbwr_we               (tlbwr_we               ),
+    .tlbfill_we             (tlbfill_we             ),
+
     .clk                (clk            ),
     .reset              (reset          ),
     .MEM_to_WB_valid    (MEM_to_WB_valid),

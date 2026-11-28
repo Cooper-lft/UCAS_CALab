@@ -6,6 +6,11 @@ module MEM_stage (
     input  wire        wb_ex,       // 异常提交时清空MEM中的年轻指令
     input  wire        ertn_flush,  // 来自WB：清除本级valid，禁止将年轻指令送入WB
 
+    input  wire        wb_refetch,
+    output wire        refetch_in_MEM,      // 有效重取记录阻止年轻EX访存、除法及INVTLB
+    output wire        mmu_state_pending_MEM,
+    output wire        tlbsrch_pending_MEM,
+
     input  wire        EX_to_MEM_valid,
     input  wire        WB_allowin,
     input  wire [`EX_TO_MEM_BUS_WD-1:0] EX_to_MEM_bus,
@@ -56,7 +61,7 @@ end
 
 assign MEM_to_WB_valid  = MEM_valid && MEM_readygo && !pipeline_flush;
 assign MEM_allowin      = !MEM_valid || MEM_to_WB_valid && WB_allowin; 
-assign pipeline_flush = wb_ex || ertn_flush;
+assign pipeline_flush = wb_ex || ertn_flush || wb_refetch;
 always @(posedge clk) begin
     if (reset || pipeline_flush) begin
         MEM_valid <= 1'b0;
@@ -96,6 +101,11 @@ wire [`EXCEPTION_BUS_WD-1:0] MEM_exception_flags; // 锁存并向WB传递的全�
 wire        MEM_has_exception;
 wire [31:0] MEM_vaddr;        // EX计算的完整访存地址，与MEM选择出的load结果分开保存
 
+wire [`TLB_OP_WD-1:0] MEM_tlb_op;
+wire       MEM_tlbsrch_found;
+wire [`TLB_IDX_WD-1:0] MEM_tlbsrch_index;
+wire       MEM_refetch;
+
 assign {MEM_pc,
         MEM_rf_we,
         MEM_dest,
@@ -112,7 +122,11 @@ assign {MEM_pc,
         MEM_is_ertn,
         MEM_exception_flags,
         MEM_vaddr,
-        MEM_mem_wait}           = MEM_data;
+        MEM_mem_wait,
+        MEM_tlb_op,
+        MEM_tlbsrch_found,
+        MEM_tlbsrch_index,
+        MEM_refetch}           = MEM_data;
 
 assign MEM_to_WB_bus        = {MEM_pc,
                               MEM_rf_we,
@@ -125,7 +139,11 @@ assign MEM_to_WB_bus        = {MEM_pc,
                               MEM_csr_wvalue,
                               MEM_is_ertn,
                               MEM_exception_flags,
-                              MEM_vaddr};
+                              MEM_vaddr,
+                              MEM_tlb_op,
+                              MEM_tlbsrch_found,
+                              MEM_tlbsrch_index,
+                              MEM_refetch};
                             
 // 从返回的32位数据中选出本次load要读取的字节或半字，再扩展成32位结果
 // 选取需要的字节数据
@@ -145,7 +163,7 @@ assign MEM_res              = (MEM_sel_rf_res) ? MEM_load_res : MEM_alu_res;
 // forward
 assign ms_valid              = MEM_valid;
 assign ms_dest               = MEM_dest;
-assign ms_rf_we              = MEM_rf_we && !MEM_has_exception;
+assign ms_rf_we              = MEM_rf_we && !MEM_has_exception && !MEM_refetch;
 assign MEM_wdata_forward     = MEM_res;
 assign MEM_has_exception     = MEM_exception_flags[`EXC_INT]  |
                                MEM_exception_flags[`EXC_ADEF] |
@@ -153,13 +171,19 @@ assign MEM_has_exception     = MEM_exception_flags[`EXC_INT]  |
                                MEM_exception_flags[`EXC_BRK]  |
                                MEM_exception_flags[`EXC_SYS]  |
                                MEM_exception_flags[`EXC_ALE];
-assign csr_in_MEM            = MEM_valid  && MEM_csr_re  && !MEM_has_exception;
-assign ertn_in_MEM           = MEM_valid  && MEM_is_ertn && !MEM_has_exception;
+assign csr_in_MEM            = MEM_valid  && MEM_csr_re  && !MEM_has_exception && !MEM_refetch;
+assign ertn_in_MEM           = MEM_valid  && MEM_is_ertn && !MEM_has_exception && !MEM_refetch;
 assign mem_ex                = MEM_valid  && MEM_has_exception;
-assign int_state_pending_MEM = MEM_valid   && !reset       && !MEM_has_exception &&
+assign int_state_pending_MEM = MEM_valid  && !reset      && !MEM_has_exception && !MEM_refetch &&
                               (MEM_is_ertn || (MEM_csr_we  && `CSR_INT_RELATED(MEM_csr_num)));
 
 
-assign load_in_MEM           = MEM_valid && MEM_sel_rf_res && MEM_mem_wait && !MEM_has_exception;
-assign ms_forward_ready      = MEM_to_WB_valid && !MEM_has_exception;
+assign load_in_MEM           = MEM_valid && MEM_sel_rf_res && MEM_mem_wait && !MEM_has_exception && !MEM_refetch;
+assign ms_forward_ready      = MEM_to_WB_valid && !MEM_has_exception && !MEM_refetch;
+assign refetch_in_MEM        = MEM_valid && MEM_refetch;
+assign mmu_state_pending_MEM = MEM_valid && !reset && !pipeline_flush && !MEM_has_exception && !MEM_refetch &&
+                               (MEM_tlb_op[`TLB_RD] || MEM_tlb_op[`TLB_WR] || MEM_tlb_op[`TLB_FILL] ||
+                                MEM_tlb_op[`TLB_INV] || (MEM_csr_we && `CSR_MMU_RELATED(MEM_csr_num)));
+assign tlbsrch_pending_MEM = MEM_valid && !reset && !MEM_has_exception && !MEM_refetch &&
+                             (MEM_tlb_op[`TLB_RD] || (MEM_csr_we && `CSR_TLBSRCH_RELATED(MEM_csr_num)));
 endmodule

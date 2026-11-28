@@ -68,7 +68,7 @@ wire data_write_ready = aresetn && !data_busy;
 wire data_conflict = wr_busy && data_sram_addr[31:2] == wr_addr[31:2]; //是否在同一个32位字
 wire data_read_ready = aresetn && !ar_pending && !data_busy && !data_conflict;
 assign data_sram_addr_ok = data_sram_wr ? data_write_ready : data_read_ready;
-wire take_write = data_sram_req && data_sram_wr && data_sram_addr_ok; 。// 有req 并且有能力接受，有些请求
+wire take_write = data_sram_req && data_sram_wr && data_sram_addr_ok;  // 有req 并且有能力接受，有些请求
 wire take_read_data = data_sram_req && !data_sram_wr && data_sram_addr_ok;
 wire inst_conflict = (wr_busy && inst_sram_addr[31:2] == wr_addr[31:2]) // 缓存写请求冲突
                    || (take_write && inst_sram_addr[31:2] == data_sram_addr[31:2]); //当前数据请求是写

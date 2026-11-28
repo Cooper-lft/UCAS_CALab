@@ -30,7 +30,34 @@ module csr (
 
     // ertn在WB生效：由CSR模块将PRMD.PPLV/PIE恢复至CRMD.PLV/IE。
     input  wire                   ertn_flush,  // WB发出的返回生效信号，同时用于流水线清空
-    output wire [31:0]            ertn_entry   // 返回目标地址，后续由CSR.ERA提供给IF级
+    output wire [31:0]            ertn_entry,  // 返回目标地址，后续由CSR.ERA提供给IF级
+
+    input  wire                   tlbsrch_we,       // TLBSRCH在WB更新CSR.TLBIDX的使能
+    input  wire                   tlbsrch_found,    // TLBSRCH是否命中，用于更新TLBIDX.NE
+    input  wire [`TLB_IDX_WD-1:0] tlbsrch_index,    // TLBSRCH命中项的索引，用于更新TLBIDX.Index
+    input  wire                   tlbrd_we,         // TLBRD在WB更新TLB相关CSR的使能
+    input  wire                   r_e,              // 读出TLB表项的存在位E，区别于单页有效位V
+    input  wire [18:0]            r_vppn,
+    input  wire [5:0]             r_ps,
+    input  wire [9:0]             r_asid,
+    input  wire                   r_g,
+    input  wire [19:0]            r_ppn0,
+    input  wire [1:0]             r_plv0,
+    input  wire [1:0]             r_mat0,
+    input  wire                   r_d0,
+    input  wire                   r_v0,
+    input  wire [19:0]            r_ppn1,
+    input  wire [1:0]             r_plv1,
+    input  wire [1:0]             r_mat1,
+    input  wire                   r_d1,
+    input  wire                   r_v1,
+    output wire [`TLB_IDX_WD-1:0] csr_tlbidx_index, // TLBIDX.Index，供TLBRD和TLBWR选择表项
+    output wire [5:0]             csr_tlbidx_ps,    // TLBIDX.PS，作为写入TLB的页大小编码
+    output wire [18:0]            csr_tlbehi_vppn,  // TLBEHI.VPPN，供TLBSRCH查询及TLB写入使用
+    output wire [9:0]             csr_asid,         // ASID.ASID，供TLB查找和写入使用
+    output wire [31:0]            csr_tlbelo0,      // TLBELO0，提供待写入TLB的偶数页信息
+    output wire [31:0]            csr_tlbelo1,      // TLBELO1，提供待写入TLB的奇数页信息
+    output wire                   tlb_w_e           // 写入TLB的存在位：重填处理期间为1，否则为~TLBIDX.NE
 );
 
 
@@ -39,14 +66,10 @@ module csr (
 // DATF对应[6:5]、DATM对应[8:7]，分别记录直接地址翻译模式下取指和数据访存的属性。
 reg [1:0] crmd_plv;
 reg       crmd_ie;
-wire      crmd_da;
-wire      crmd_pg;
-wire [1:0] crmd_datf;
-wire [1:0] crmd_datm;
-assign crmd_da   = 1'b1;    // 直接地址翻译使能固定为1
-assign crmd_pg   = 1'b0;    // 分页关闭
-assign crmd_datf = 2'b00;   // 取指属性暂为常值
-assign crmd_datm = 2'b00;   // 数据访问属性暂为常值
+reg       crmd_da;
+reg       crmd_pg;
+reg [1:0] crmd_datf;
+reg [1:0] crmd_datm;
 // 异常前的特权级。
 // PPLV/PIE对应PRMD[1:0]/[2]，供ertn恢复到CRMD。
 reg [1:0] prmd_pplv;
@@ -82,6 +105,33 @@ reg [31:0] save1;
 reg [31:0] save2;
 reg [31:0] save3;
 
+// PALEN=32，TLBELO.PPN位于[27:8]，其余保留位读0、写忽略。
+reg [`TLB_IDX_WD-1:0] tlbidx_index;
+reg [5:0] tlbidx_ps;
+reg       tlbidx_ne;
+reg [18:0] tlbehi_vppn;
+reg [31:0] tlbelo0;
+reg [31:0] tlbelo1;
+reg [9:0] asid;
+reg [25:0] tlbrentry_pa;
+reg [31:0] dmw0;
+reg [31:0] dmw1;
+wire [31:0] tlbidx_value; 
+wire [31:0] tlbehi_value;
+wire [31:0] asid_value;
+wire       tlb_csr_update;
+assign tlb_csr_update = !reset && !wb_ex && !ertn_flush;
+assign tlbidx_value = {tlbidx_ne, 1'b0, tlbidx_ps, {(24-`TLB_IDX_WD){1'b0}}, tlbidx_index};
+assign tlbehi_value = {tlbehi_vppn, 13'b0};
+assign asid_value = {8'b0, 8'd10, 6'b0, asid}; // ASIDBITS只读，固定返回10
+assign csr_tlbidx_index = tlbidx_index;
+assign csr_tlbidx_ps = tlbidx_ps;
+assign csr_tlbehi_vppn = tlbehi_vppn;
+assign csr_asid = asid;
+assign csr_tlbelo0 = tlbelo0;
+assign csr_tlbelo1 = tlbelo1;
+assign tlb_w_e = (estat_ecode == `ECODE_TLBR) || !tlbidx_ne;
+
 // 正常的csrwr/csrxchg允许写入；异常提交或ertn生效时，屏蔽软件写请求。
 wire csr_write;
 assign csr_write = csr_we && !wb_ex && !ertn_flush;
@@ -91,7 +141,7 @@ wire [12:0] estat_is;   // 各中断源拼合后的状态，区别于异常原�
 assign estat_is = {1'b0, estat_timer_is, 1'b0, estat_hw_is, estat_sw_is};
 assign has_int = ((estat_is & ecfg_lie) != 13'b0) && crmd_ie;
 
-// 普通异常仅修改PLV/IE；DA/PG/DATF/DATM为常值，TLB留待后续实验。
+// 普通异常保留地址翻译配置；CRMD.DA/PG/DATF/DATM现在支持软件掩码写入。
 // CRMD的PLV/IE更新优先级：复位 > 异常提交 > ertn恢复 > CSR掩码写。
 always @(posedge clk) begin
     if (reset) begin
@@ -115,7 +165,31 @@ always @(posedge clk) begin
             crmd_plv <= (crmd_plv & ~csr_wmask[1:0]) | (csr_wvalue[1:0] & csr_wmask[1:0]);
             crmd_ie  <= (crmd_ie & ~csr_wmask[2]) | (csr_wvalue[2] & csr_wmask[2]);
         end
-            // 固定域不参与复位赋值或CSR写入，只有PLV/IE执行上述状态更新。
+    end
+end
+
+// 复位进入直接模式；重填异常进入直接模式，从重填异常返回时恢复映射模式。
+always @(posedge clk) begin
+    if (reset) begin
+        crmd_da   <= 1'b1;
+        crmd_pg   <= 1'b0;
+        crmd_datf <= 2'b0;
+        crmd_datm <= 2'b0;
+    end else begin
+        if (wb_ex && wb_ecode == `ECODE_TLBR) begin
+            crmd_da <= 1'b1;
+            crmd_pg <= 1'b0;
+        end else if (ertn_flush && estat_ecode == `ECODE_TLBR) begin
+            crmd_da <= 1'b0;
+            crmd_pg <= 1'b1;
+        end else if (csr_write && csr_num == `CSR_CRMD) begin
+            crmd_da <= (crmd_da & ~csr_wmask[3]) | (csr_wvalue[3] & csr_wmask[3]);
+            crmd_pg <= (crmd_pg & ~csr_wmask[4]) | (csr_wvalue[4] & csr_wmask[4]);
+        end
+        if (csr_write && csr_num == `CSR_CRMD) begin
+            crmd_datf <= (crmd_datf & ~csr_wmask[6:5]) | (csr_wvalue[6:5] & csr_wmask[6:5]);
+            crmd_datm <= (crmd_datm & ~csr_wmask[8:7]) | (csr_wvalue[8:7] & csr_wmask[8:7]);
+        end
     end
 end
 
@@ -255,6 +329,67 @@ always @(posedge clk) begin
         save3 <= (csr_wmask & csr_wvalue | ~csr_wmask & save3);
 end
 
+// TLBIDX：TLBSRCH只改NE与命中Index，未命中时保留原Index；TLBRD不改Index。
+always @(posedge clk) begin
+    if (reset) begin
+        tlbidx_index <= {`TLB_IDX_WD{1'b0}};
+        tlbidx_ps <= 6'b0;
+        tlbidx_ne <= 1'b0;
+    end else if (tlb_csr_update && tlbsrch_we) begin
+        tlbidx_ne <= !tlbsrch_found;
+        if (tlbsrch_found)
+            tlbidx_index <= tlbsrch_index;
+    end else if (tlb_csr_update && tlbrd_we) begin
+        tlbidx_ne <= !r_e;
+        tlbidx_ps <= r_e ? r_ps : 6'b0;
+    end else if (csr_write && csr_num == `CSR_TLBIDX) begin
+        tlbidx_index <= (tlbidx_index & ~csr_wmask[`TLB_IDX_WD-1:0]) |
+                        (csr_wvalue[`TLB_IDX_WD-1:0] & csr_wmask[`TLB_IDX_WD-1:0]);
+        tlbidx_ps <= (tlbidx_ps & ~csr_wmask[29:24]) | (csr_wvalue[29:24] & csr_wmask[29:24]);
+        tlbidx_ne <= (tlbidx_ne & ~csr_wmask[31]) | (csr_wvalue[31] & csr_wmask[31]);
+    end
+end
+
+// TLBRD读取空项时清空ASID、TLBEHI、TLBELO0/1和PS，NE置1，Index保持。
+always @(posedge clk) begin
+    if (reset) begin
+        tlbehi_vppn <= 19'b0;
+        asid <= 10'b0;
+        tlbelo0 <= 32'b0;
+        tlbelo1 <= 32'b0;
+    end else if (tlb_csr_update && tlbrd_we) begin
+        tlbehi_vppn <= r_e ? r_vppn : 19'b0;
+        asid <= r_e ? r_asid : 10'b0;
+        tlbelo0 <= r_e ? {4'b0, r_ppn0, 1'b0, r_g, r_mat0, r_plv0, r_d0, r_v0} : 32'b0;
+        tlbelo1 <= r_e ? {4'b0, r_ppn1, 1'b0, r_g, r_mat1, r_plv1, r_d1, r_v1} : 32'b0;
+    end else begin
+        if (csr_write && csr_num == `CSR_TLBEHI)
+            tlbehi_vppn <= (tlbehi_vppn & ~csr_wmask[31:13]) | (csr_wvalue[31:13] & csr_wmask[31:13]);
+        if (csr_write && csr_num == `CSR_ASID)
+            asid <= (asid & ~csr_wmask[9:0]) | (csr_wvalue[9:0] & csr_wmask[9:0]);
+        if (csr_write && csr_num == `CSR_TLBELO0)
+            tlbelo0 <= ((tlbelo0 & ~csr_wmask) | (csr_wvalue & csr_wmask)) & 32'h0fffff7f;
+        if (csr_write && csr_num == `CSR_TLBELO1)
+            tlbelo1 <= ((tlbelo1 & ~csr_wmask) | (csr_wvalue & csr_wmask)) & 32'h0fffff7f;
+    end
+end
+
+// TLBRENTRY低6位恒0。
+always @(posedge clk) begin
+    if (reset) begin
+        tlbrentry_pa <= 26'b0;
+        dmw0 <= 32'b0;
+        dmw1 <= 32'b0;
+    end else begin
+        if (csr_write && csr_num == `CSR_TLBRENTRY)
+            tlbrentry_pa <= (tlbrentry_pa & ~csr_wmask[31:6]) | (csr_wvalue[31:6] & csr_wmask[31:6]);
+        if (csr_write && csr_num == `CSR_DMW0)
+            dmw0 <= ((dmw0 & ~csr_wmask) | (csr_wvalue & csr_wmask)) & 32'hee000039;
+        if (csr_write && csr_num == `CSR_DMW1)
+            dmw1 <= ((dmw1 & ~csr_wmask) | (csr_wvalue & csr_wmask)) & 32'hee000039;
+    end
+end
+
 wire [31:0] crmd_value;
 wire [31:0] prmd_value;
 wire [31:0] estat_value;
@@ -283,7 +418,15 @@ assign csr_read_data = ({32{csr_num == `CSR_CRMD  }} & crmd_value)
                      | ({32{csr_num == `CSR_TID   }} & tid)
                      | ({32{csr_num == `CSR_TCFG  }} & tcfg_value)
                      | ({32{csr_num == `CSR_TVAL  }} & timer_cnt)   // TVAL只读，直接返回倒计时器当前值
-                     | ({32{csr_num == `CSR_TICLR }} & {31'b0, ticlr_clr});
+                     | ({32{csr_num == `CSR_TICLR }} & {31'b0, ticlr_clr})
+                     | ({32{csr_num == `CSR_TLBIDX}} & tlbidx_value)
+                     | ({32{csr_num == `CSR_TLBEHI}} & tlbehi_value)
+                     | ({32{csr_num == `CSR_TLBELO0}} & tlbelo0)
+                     | ({32{csr_num == `CSR_TLBELO1}} & tlbelo1)
+                     | ({32{csr_num == `CSR_ASID}} & asid_value)
+                     | ({32{csr_num == `CSR_TLBRENTRY}} & {tlbrentry_pa, 6'b0})
+                     | ({32{csr_num == `CSR_DMW0}} & dmw0)
+                     | ({32{csr_num == `CSR_DMW1}} & dmw1);
 
 // 当csr-re = 1  的时候才进行并
 assign csr_rvalue = {32{csr_re}} & csr_read_data;

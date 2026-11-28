@@ -15,6 +15,16 @@ module WB_stage (
     output wire [31:0] WB_res,
     output wire        ws_valid,
 
+    output wire        wb_refetch,             // 重取记录清空流水线，IF使用WB_pc作为目标
+    output wire        mmu_state_pending_WB,
+    output wire        tlbsrch_pending_WB,
+    output wire        tlbsrch_we,             // 将EX保存的查找结果写入TLBIDX
+    output wire        tlbsrch_found,
+    output wire [`TLB_IDX_WD-1:0] tlbsrch_index,
+    output wire        tlbrd_we,               // 在WB读取TLB并更新相关CSR
+    output wire        tlbwr_we,               // 在WB按TLBIDX.Index写TLB
+    output wire        tlbfill_we,             // 在WB按硬件选择的索引填TLB
+
     // 对CSR模块的实际访问接口：使能信号已结合WB_valid和reset。
     // 编号、掩码和数据无需在无效拍清零，CSR模块仅在对应使能有效时使用它们。
     output wire        csr_re,      // 读CSR旧值，供三条CSR指令写回rd
@@ -54,10 +64,16 @@ wire [`EXCEPTION_BUS_WD-1:0] WB_exception_flags;
 wire        WB_has_exception;
 wire [31:0] WB_vaddr;
 
+wire [`TLB_OP_WD-1:0] WB_tlb_op;
+wire        WB_tlbsrch_found;
+wire [`TLB_IDX_WD-1:0] WB_tlbsrch_index;
+wire        WB_refetch;
+wire        WB_commit;
+
 assign WB_readygo       = 1'b1;
 assign WB_allowin       = !WB_valid || WB_readygo;
-assign pipeline_flush   = wb_ex || ertn_flush;
-// 异常/返回优先清除valid和流水数据，不让年轻指令在同一边沿替换进来
+assign pipeline_flush   = wb_ex || ertn_flush || wb_refetch;
+// 异常/返回/重取优先清除valid和流水数据，不让年轻指令在同一边沿替换进来
 always @(posedge clk) begin
     if (reset || pipeline_flush) begin
         WB_valid <= 1'b0;
@@ -85,11 +101,15 @@ assign {WB_pc_r,
         WB_csr_wvalue,
         WB_is_ertn,
         WB_exception_flags,
-        WB_vaddr} = WB_data;
+        WB_vaddr,
+        WB_tlb_op,
+        WB_tlbsrch_found,
+        WB_tlbsrch_index,
+        WB_refetch} = WB_data;
 
 // 数据直接输出；无效拍的值无意义，由写使能、前递valid及调试端有效性判断屏蔽。
 assign WB_pc       = WB_pc_r;
-assign WB_rf_we    = WB_valid && WB_gr_we && !WB_is_ertn && !wb_ex && !reset;
+assign WB_rf_we    = WB_valid && WB_gr_we && !WB_is_ertn && !pipeline_flush && !reset;
 assign WB_dest     = WB_dest_r;
 // 三条CSR指令均返回CSR旧值；后续CSR模块应先组合读旧值，再在时钟沿完成写入。
 assign WB_res      = WB_csr_re ? csr_rvalue : WB_normal_res;
@@ -107,7 +127,7 @@ assign WB_has_exception = WB_exception_flags[`EXC_INT]  |
                           WB_exception_flags[`EXC_BRK]  |
                           WB_exception_flags[`EXC_SYS]  |
                           WB_exception_flags[`EXC_ALE];
-assign wb_ex       = WB_valid && WB_has_exception && !reset;
+assign wb_ex       = WB_valid && WB_has_exception && !WB_refetch && !reset;
 // 手册6.2.2：同一条指令INT优先，其后为取指、译码、执行异常;(译码级例外)INE/BRK/SYS译码互斥。
 // 不同指令的异常由顺序到达WB及冲刷保证较老指令优先，不能用类型优先级越过较老指令。
 assign wb_ecode    = WB_exception_flags[`EXC_INT]  ? `ECODE_INT :
@@ -118,9 +138,24 @@ assign wb_ecode    = WB_exception_flags[`EXC_INT]  ? `ECODE_INT :
                      WB_exception_flags[`EXC_ALE]  ? `ECODE_ALE : `ECODE_INT;
 assign wb_esubcode = 9'b0;
 assign wb_vaddr    = WB_vaddr;
-assign ertn_flush  = WB_valid && WB_is_ertn && !wb_ex && !reset;
-assign int_state_pending_WB = WB_valid && !reset && !WB_has_exception &&
+assign ertn_flush  = WB_valid && WB_is_ertn && !wb_ex && !WB_refetch && !reset; 
+assign int_state_pending_WB = WB_valid && !reset && !WB_has_exception && !WB_refetch &&
                               (WB_is_ertn || (WB_csr_we && `CSR_INT_RELATED(WB_csr_num)));
+
+// 重取保持原有CSR状态和特权级；真实异常不会由这条被取消的旧记录提交。
+assign wb_refetch       = WB_valid && WB_refetch && !reset;
+assign WB_commit        = WB_valid && !reset && !pipeline_flush;
+assign tlbsrch_we       = WB_commit && WB_tlb_op[`TLB_SRCH];
+assign tlbsrch_found    = WB_tlbsrch_found;
+assign tlbsrch_index    = WB_tlbsrch_index;
+assign tlbrd_we         = WB_commit && WB_tlb_op[`TLB_RD];
+assign tlbwr_we         = WB_commit && WB_tlb_op[`TLB_WR]; 
+assign tlbfill_we       = WB_commit && WB_tlb_op[`TLB_FILL];
+assign mmu_state_pending_WB = WB_commit && 
+                              (WB_tlb_op[`TLB_RD] || WB_tlb_op[`TLB_WR] || WB_tlb_op[`TLB_FILL] ||
+                               WB_tlb_op[`TLB_INV] || (WB_csr_we && `CSR_MMU_RELATED(WB_csr_num)));
+assign tlbsrch_pending_WB   = WB_commit &&
+                              (WB_tlb_op[`TLB_RD] || (WB_csr_we && `CSR_TLBSRCH_RELATED(WB_csr_num)));
 
 assign ws_valid     = WB_valid;
 

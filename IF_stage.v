@@ -7,6 +7,8 @@ module IF_stage (
     input  wire [31:0] ex_entry,    // CSR.EENTRY给出的异常入口
     input  wire        ertn_flush,  // 来自WB：丢弃当前旧指令，并立即改从返回地址取指
     input  wire [31:0] ertn_entry,  // 来自CSR模块：ertn返回地址，由ERA提供
+    input  wire        wb_refetch,  // 重取记录到达WB，取消旧路径但不更新异常CSR
+    input  wire [31:0] refetch_pc,  // 带重取标记的指令自身PC
     // branch form ID
     input  wire        br_taken,
     input  wire [31:0] br_target,
@@ -33,7 +35,7 @@ module IF_stage (
 
 wire        IF_allowin;
 wire        IF_readygo;
-wire        pipeline_flush;     // 异常与返回均需取消旧指令并强制取新目标
+wire        pipeline_flush;     // 异常、返回与重取均需取消旧指令并强制取新目标
 wire        to_IF_valid;        // （可理解成pre-IF_readygo）IF前的预取指令阶段（伪流水级）pre-IF级（发出请求）是否完成了地址请求
 reg         IF_valid;
 
@@ -44,18 +46,18 @@ wire [31:0] inst;
 wire        nextpc_adef;        // pre-IF检查即将请求的PC，按教材在发出请求之前检测
 reg         IF_adef;            // 与pc在同一边沿锁存，不能用下一次nextpc的异常标记当前指令
 
-wire        IF_cancel;          // 本拍异常、返回或分支取消IF中的旧指令
+wire        IF_cancel;          // 本拍异常、返回、重取或分支取消IF中的旧指令
 wire        IF_wait_data;       // IF 中有正常取指记录，而且此前尚未缓存返回数据(只有指令码存入buffer中才拉低)
 wire        pre_IF_req_allowed; // 允许pre-IF发请求或生成不访存的ADEF记录
 reg         inst_buf_valid;     // 返回已到，但ID还不能接收
 reg  [31:0] inst_buf_data;      // 缓存返回的指令码
 reg         IF_cancel_pending;  // 已取消的请求尚未返回，收到data_ok后丢弃
 reg         redirect_pending;   // 重定向目标的请求尚未完成（之前已经确定了跳转目标，并保存到 redirect_pc，但还没完成目标地址的请求。）
-reg  [31:0] redirect_pc;        // 保存重定向信号(产生flush的，包括分支指令，异常取消和ertn)给出的目标地址
+reg  [31:0] redirect_pc;        // 保存重定向信号(产生flush的，包括分支指令，异常取消，ertn和重取)给出的目标地址
 
 assign IF_allowin       = !IF_valid || IF_readygo && ID_allowin;
 assign IF_readygo       = (IF_adef || inst_buf_valid || inst_sram_data_ok) && !IF_cancel_pending;
-assign pipeline_flush   = wb_ex || ertn_flush;
+assign pipeline_flush   = wb_ex || ertn_flush || wb_refetch;
 assign IF_cancel        = pipeline_flush || br_taken_cancel;
 assign IF_wait_data     = IF_valid && !IF_adef && !inst_buf_valid;
 // 返回生效当拍不再向ID提交旧路径上的指令。
@@ -89,9 +91,10 @@ assign inst                 = IF_adef ? 32'b0 : inst_buf_valid ? inst_buf_data :
 assign inst_sram_addr       = nextpc;
 
 assign seq_pc       = pc + 3'h4;
-// 异常提交 > ertn返回 > ID普通分支 > 顺序PC
+// 异常提交 > ertn返回 > 重取当前指令 > ID普通分支 > 已保存目标 > 顺序PC
 assign nextpc       = (wb_ex            ) ?  ex_entry    :
                       (ertn_flush       ) ?  ertn_entry  :
+                      (wb_refetch       ) ?  refetch_pc  :
                       (br_taken         ) ?  br_target   :
                       (redirect_pending ) ?  redirect_pc : seq_pc;
 
