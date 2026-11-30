@@ -20,18 +20,33 @@
 // {读CSR标记, 写CSR标记, CSR编号, 写掩码, 写入值, ertn标记}
 `define CSR_BUS_WD          (1 + 1 + `CSR_NUM_WD + 32 + 32 + 1)
 
-// exp13异常标志：{INT, ADEF, INE, BRK, SYS, ALE}
-`define EXCEPTION_BUS_WD    6
-`define EXC_INT             5
-`define EXC_ADEF            4
-`define EXC_INE             3
-`define EXC_BRK             2
-`define EXC_SYS             1
-`define EXC_ALE             0
+// 取指 TLB 标记：{TLBR, PIF, PPI}；数据 TLB 标记：{TLBR, PIL, PIS, PPI, PME}。
+`define INST_TLB_EXC_WD     3
+`define DATA_TLB_EXC_WD     5
+`define IF_EXCEPTION_BUS_WD (1 + `INST_TLB_EXC_WD)
+// 异常向量现按中断、取指、译码、执行的顺序从高位到低位排列。
+`define EXCEPTION_BUS_WD    14  // 整个异常向量的长度
+`define EXC_INT             13  // 中断（在ID级采样）
+// IF
+`define EXC_ADEF            12  // 取指地址错，本实现为虚拟 PC 未按 4 字节对齐
+`define EXC_IF_TLBR         11  // 取指 TLB 未命中，触发 TLB 重填异常
+`define EXC_PIF             10  // 取指页无效：TLB 命中且页的 V=0
+`define EXC_IF_PPI           9  // 取指页特权级不合规
+// ID
+`define EXC_INE              8  // 指令不存在异常：译码无法识别指令编码
+`define EXC_BRK              7  // break 指令触发的断点异常
+`define EXC_SYS              6  // syscall 指令触发的系统调用异常
+`define EXC_ALE              5  // load/store 地址未按访问宽度对齐
+// EX
+`define EXC_EX_TLBR          4  // load/store 的 TLB 未命中，触发 TLB 重填异常
+`define EXC_PIL              3  // load 页无效：TLB 命中且页的 V=0
+`define EXC_PIS              2  // store 页无效：TLB 命中且页的 V=0
+`define EXC_EX_PPI           1  // load/store 页特权级不合规
+`define EXC_PME              0  // 页修改异常：store 命中有效且特权级合规的页，但 D=0
 // 原总线字段宽度 + CSR附加信息；146表示ID总线中除ALU控制向量外的原字段总宽度。
-// IF->ID保持65位；ID->EX追加TLB操作/op/重取标记，EX->MEM及MEM->WB追加TLB查找结果和重取标记。
-// EX之后另带完整32位数据访存地址，不能用load结果或地址低两位替代BADV输入。
-`define IF_TO_ID_BUS_WD     (64 + 1)
+// IF->ID 携带 PC、指令及取指异常；其余级使用完整异常向量。
+// EX 之后携带出错虚地址，取指异常使用虚拟 PC，访存异常使用访存虚地址。
+`define IF_TO_ID_BUS_WD     (64 + `IF_EXCEPTION_BUS_WD)
 `define ID_TO_EX_BUS_WD     (146 + `ALU_OP_WD + `CSR_BUS_WD + `EXCEPTION_BUS_WD + 2 + `TLB_OP_WD + 5 + 1)
 `define EX_TO_MEM_BUS_WD    (76 + `CSR_BUS_WD + `EXCEPTION_BUS_WD + 32 + 1 + `TLB_BUS_WD + 1)
 `define MEM_TO_WB_BUS_WD    (70 + `CSR_BUS_WD + `EXCEPTION_BUS_WD + 32 + `TLB_BUS_WD + 1)
@@ -43,13 +58,18 @@
 `define INST_TLBWR          32'h06483000
 `define INST_TLBFILL        32'h06483400
 `define INVTLB_OPCODE       17'h00c93
-`define ECODE_TLBR          6'h3f
 `define ECODE_INT           6'h00           // 中断也是异常；不能用异常码是否为0判断有无异常
-`define ECODE_ADE           6'h08           // 本阶段仅实现取指地址错ADEF，子码为0
+`define ECODE_PIL           6'h01           // load 页无效
+`define ECODE_PIS           6'h02           // store 页无效
+`define ECODE_PIF           6'h03           // 取指页无效
+`define ECODE_PME           6'h04           // 页修改异常
+`define ECODE_PPI           6'h07           // 页特权级不合规
+`define ECODE_ADE           6'h08           // 本阶段仅实现取指地址错ADEF，子码为0；ADEM由于32位精简指令集架构中，虚拟地址线性平整没有空洞，所以没有ADEM访存地址错（对于虚拟地址合法性的判断）
 `define ECODE_ALE           6'h09           // load/store地址非对齐
 `define ECODE_SYS           6'h0b           // SYS系统调用异常码
 `define ECODE_BRK           6'h0c           // break断点异常
 `define ECODE_INE           6'h0d           // 未匹配当前已实现指令的译码
+`define ECODE_TLBR          6'h3f           // TLB 重填的架构异常码
 `define ESUBCODE_SYS        9'h000          // SYS异常子码，与指令低15位code无关
 
 `define CSR_CRMD    14'h0000

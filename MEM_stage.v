@@ -98,8 +98,8 @@ wire [31:0] MEM_csr_wmask;    // 随指令传递的写掩码
 wire [31:0] MEM_csr_wvalue;   // 随指令传递的写入值
 wire        MEM_is_ertn;      // 到WB后产生返回生效信号
 wire [`EXCEPTION_BUS_WD-1:0] MEM_exception_flags; // 锁存并向WB传递的全部异常标记
-wire        MEM_has_exception;
-wire [31:0] MEM_vaddr;        // EX计算的完整访存地址，与MEM选择出的load结果分开保存
+wire        MEM_has_exception;  // 前级送来的异常向量中至少有一位有效
+wire [31:0] MEM_vaddr;          // 异常访问的原始虚地址，与 load 结果分开保存
 
 wire [`TLB_OP_WD-1:0] MEM_tlb_op;
 wire       MEM_tlbsrch_found;
@@ -165,12 +165,9 @@ assign ms_valid              = MEM_valid;
 assign ms_dest               = MEM_dest;
 assign ms_rf_we              = MEM_rf_we && !MEM_has_exception && !MEM_refetch;
 assign MEM_wdata_forward     = MEM_res;
-assign MEM_has_exception     = MEM_exception_flags[`EXC_INT]  |
-                               MEM_exception_flags[`EXC_ADEF] |
-                               MEM_exception_flags[`EXC_INE]  |
-                               MEM_exception_flags[`EXC_BRK]  |
-                               MEM_exception_flags[`EXC_SYS]  |
-                               MEM_exception_flags[`EXC_ALE];
+// MEM 将 EX 传来的异常标记和出错虚地址送到 WB。
+// 本级有有效异常记录时，mem_ex 阻止年轻指令在 EX 提前访存或执行 INVTLB。
+assign MEM_has_exception     = (MEM_exception_flags != 0);
 assign csr_in_MEM            = MEM_valid  && MEM_csr_re  && !MEM_has_exception && !MEM_refetch;
 assign ertn_in_MEM           = MEM_valid  && MEM_is_ertn && !MEM_has_exception && !MEM_refetch;
 assign mem_ex                = MEM_valid  && MEM_has_exception;

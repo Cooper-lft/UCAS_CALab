@@ -35,7 +35,8 @@ module EX_stage (
     output wire [  1:0] EX_data_sram_size,
     input  wire         EX_data_sram_addr_ok,
     output wire [  3:0] EX_data_sram_wstrb,
-    output wire [ 31:0] EX_data_sram_addr,
+    output wire [ 31:0] data_vaddr,  // ALU 算出的访存虚地址
+    input  wire [`DATA_TLB_EXC_WD-1:0] data_tlb_exception_flags, // core 给出的 {TLBR, PIL, PIS, PPI, PME}
     output wire [ 31:0] EX_data_sram_wdata,
 
     // data_harzard detect & forwarding path
@@ -102,6 +103,7 @@ wire        EX_div_signed;  // 有符号运算(求商或者取余)
 wire        EX_div_is_mod;  // 选择余数，否则选择商
 wire [ 1:0] EX_mem_size;    // 00为字节，01为半字，10为字
 wire        EX_load_unsigned;
+wire [31:0] EX_mem_vaddr;   // load/store 的有效虚地址
 wire [31:0] EX_store_data;  // store 从ID接收的原始rd数据
 wire [ 3:0] EX_store_mask;
 
@@ -118,11 +120,13 @@ wire [`CSR_NUM_WD-1:0] EX_csr_num; // CSR编号
 wire [31:0] EX_csr_wmask;     // ID已取得的写掩码
 wire [31:0] EX_csr_wvalue;    // ID已取得的写入值，后续不再重新读取GR[rd]
 wire        EX_is_ertn;       // ertn标记随指令流向WB
-wire [`EXCEPTION_BUS_WD-1:0] EX_exception_flags_in; // 从ID锁存，含中断和取指/译码异常
-wire [`EXCEPTION_BUS_WD-1:0] EX_exception_flags;    // 合入本拍ALE后的完整异常信息
-wire        EX_ale;
+wire [`EXCEPTION_BUS_WD-1:0] EX_exception_flags_in;         // 从ID锁存，含中断和取指/译码异常
+wire [`EXCEPTION_BUS_WD-1:0] EX_exception_flags;            // 合入 EX 级检测结果的完整异常向量
+wire [ `DATA_TLB_EXC_WD-1:0] EX_data_tlb_exception_flags;   // 对无 ALE 的访存保留数据 TLB 异常
+wire [31:0] EX_exception_vaddr;     // 取指异常用虚拟 PC，访存异常用 ALU 算出的虚地址
+wire        EX_ale;                 // ALE 数据地址对齐错，按 load/store 访问宽度检查
 wire        EX_has_exception;
-wire        EX_request_allowed; // 本拍允许访存或启动除法；地址和数据无需因取消而清零
+wire        EX_request_allowed;     // 本拍允许访存或启动除法；地址和数据无需因取消而清零
 wire        EX_is_rdcntvl;
 wire        EX_is_rdcntvh;
 reg  [63:0] timer_64;           // 独立递增计时器，复位为0，流水停顿和异常清空不影响计时
@@ -142,17 +146,21 @@ always @(posedge clk) begin
 end
 assign EX_cnt_res = EX_is_rdcntvh ? timer_64[63:32] : timer_64[31:0];
 
-// 教材7.3.1.2：在EX发请求之前判断ALE。字访问检查低两位，半字检查最低位，字节无需对齐。
-assign EX_ale = EX_mem_en && (((EX_mem_size == 2'b10) && (EX_alu_res[1] | EX_alu_res[0])) ||
-                              ((EX_mem_size == 2'b01) && EX_alu_res[0]));
-// ALE为异常向量最低位，其余位来自ID；各级检测，WB按手册优先级统一选择原因。
-assign EX_exception_flags = EX_exception_flags_in | {{(`EXCEPTION_BUS_WD-1){1'b0}}, EX_ale};
-assign EX_has_exception = EX_exception_flags[`EXC_INT]  |
-                          EX_exception_flags[`EXC_ADEF] |
-                          EX_exception_flags[`EXC_INE]  |
-                          EX_exception_flags[`EXC_BRK]  |
-                          EX_exception_flags[`EXC_SYS]  |
-                          EX_exception_flags[`EXC_ALE];
+// EX 在访存请求发出前检测 ALE（访存地址非对齐异常）。
+// 字访问检查地址低两位，半字检查最低位，字节无需对齐（教材 7.3.1.2）。
+assign EX_ale = EX_mem_en && (((EX_mem_size == 2'b10) && (EX_mem_vaddr[1:0] != 2'b00)) ||
+                              ((EX_mem_size == 2'b01) && EX_mem_vaddr[0]));
+// 走 TLB 翻译的 load/store 还会使用 core 给出的数据 TLB 异常结果。
+// 包括 TLBR（未命中）、PIL（读页无效）、PIS（写页无效）、PPI（页特权级不合规）和 PME（store 访问 D=0 的页）。
+// ALE 优先于数据 TLB 异常，只有访存指令才使用数据端口TLB的检测结果。
+assign EX_data_tlb_exception_flags = (EX_mem_en && !EX_ale) ? data_tlb_exception_flags :
+                                                             {`DATA_TLB_EXC_WD{1'b0}};
+// 将前级传来的中断、取指和译码标记与本级检测的访存异常拼接成完整异常向量一起送到 MEM。
+assign EX_exception_flags = {EX_exception_flags_in[`EXC_INT:`EXC_SYS],
+                             EX_ale, EX_data_tlb_exception_flags};
+assign EX_has_exception   = (EX_exception_flags != 0);
+// 看产生异常的虚地址是取指阶段的PC还是访存的地址
+assign EX_exception_vaddr = (EX_exception_flags_in[`EXC_ADEF:`EXC_IF_PPI] != 0) ? EX_pc : EX_mem_vaddr;
 // EX自身有异常或重取标记、MEM有异常/ertn/重取记录、WB正在清空时，禁止EX访存、除法或INVTLB。
 assign EX_request_allowed = EX_valid && !reset && !EX_has_exception && !EX_refetch &&
                             !mem_ex && !ertn_in_MEM && !refetch_in_MEM && !pipeline_flush;
@@ -189,7 +197,7 @@ assign EX_to_MEM_bus    = {EX_pc,
                             EX_wdata,
                             EX_mem_size,
                             EX_load_unsigned,
-                            EX_alu_res[1:0],                // 地址最低两位
+                            EX_mem_vaddr[1:0],              // 地址最低两位
                             EX_csr_re,
                             EX_csr_we,
                             EX_csr_num,
@@ -197,7 +205,7 @@ assign EX_to_MEM_bus    = {EX_pc,
                             EX_csr_wvalue,
                             EX_is_ertn,
                             EX_exception_flags,
-                            EX_alu_res,                     // 完整有效地址随指令传递，供ALE更新BADV
+                            EX_exception_vaddr,             // 出错的虚地址
                             EX_mem_en && !EX_has_exception, // 正常load/store均等待data_ok
                             EX_tlb_op,
                             s1_found,
@@ -238,8 +246,8 @@ assign {EX_pc,
         EX_refetch}    = EX_data;
 
 
-assign EX_store_mask        = (EX_mem_size == 2'b00) ? (4'b0001 << EX_alu_res[1:0])         :
-                              (EX_mem_size == 2'b01) ? (EX_alu_res[1] ? 4'b1100 : 4'b0011)  :
+assign EX_store_mask        = (EX_mem_size == 2'b00) ? (4'b0001 << EX_mem_vaddr[1:0])         :
+                              (EX_mem_size == 2'b01) ? (EX_mem_vaddr[1] ? 4'b1100 : 4'b0011)  :
                                4'b1111;
 assign EX_data_sram_wstrb      = {4{EX_request_allowed}} & EX_mem_we & EX_store_mask; // 屏蔽异常或ertn或重取之后的年轻store
 assign EX_data_sram_wdata   = (EX_mem_size == 2'b00) ? {4{EX_store_data[7:0]}}  :
@@ -247,8 +255,10 @@ assign EX_data_sram_wdata   = (EX_mem_size == 2'b00) ? {4{EX_store_data[7:0]}}  
                               EX_store_data;
 assign EX_data_sram_wr      = |EX_mem_we;
 assign EX_data_sram_size    = EX_mem_size;
-assign EX_data_sram_req     = EX_request_allowed && EX_mem_en && MEM_allowin; // 同时屏蔽年轻load和store请求。
-assign EX_data_sram_addr    = EX_alu_res;
+assign EX_data_sram_req     = EX_request_allowed && EX_mem_en && MEM_allowin;
+// 访存地址直接计算基址加偏移，独立于 ALU 的加减选择。
+assign EX_mem_vaddr = EX_alu_src1 + EX_alu_src2;
+assign data_vaddr   = EX_mem_vaddr;
 alu u_alu(
     .alu_op     (EX_alu_op  ),
     .alu_src1   (EX_alu_src1),
@@ -273,8 +283,9 @@ assign int_state_pending_EX = EX_valid && !reset && !EX_has_exception && !EX_ref
 // TLBSRCH只在CSR写入生效之后查询；停顿时不将旧查询结果送入MEM。
 assign EX_tlbsrch_hazard = EX_tlb_op[`TLB_SRCH] && (tlbsrch_pending_MEM || tlbsrch_pending_WB);
 assign s1_vppn     = EX_tlb_op[`TLB_INV]  ? EX_alu_src2[31:13] :
-                     EX_tlb_op[`TLB_SRCH] ? csr_tlbehi_vppn : EX_alu_res[31:13];
-assign s1_va_bit12 = EX_tlb_op[`TLB_INV] ? EX_alu_src2[12] : EX_alu_res[12];
+                     EX_tlb_op[`TLB_SRCH] ? csr_tlbehi_vppn : EX_mem_vaddr[31:13];
+assign s1_va_bit12 = EX_tlb_op[`TLB_INV]  ? EX_alu_src2[12] :
+                      EX_tlb_op[`TLB_SRCH] ? 1'b0            : EX_mem_vaddr[12];
 assign s1_asid     = EX_tlb_op[`TLB_INV] ? EX_alu_src1[9:0] : csr_asid;
 assign invtlb_op   = EX_invtlb_op;
 assign invtlb_valid = EX_tlb_op[`TLB_INV] && EX_request_allowed && EX_to_MEM_valid && MEM_allowin;

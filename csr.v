@@ -23,10 +23,10 @@ module csr (
     // wb_ecode/wb_esubcode描述异常原因，例如syscall对应6'h0b和9'b0。
     input  wire                   wb_ex,
     input  wire [31:0]            wb_pc,
-    input  wire [31:0]            wb_vaddr,    // ALE时写BADV的完整地址；ADEF时BADV应取wb_pc
+    input  wire [31:0]            wb_vaddr,    // ALE 或 TLB 异常的出错虚地址，ADEF 使用 wb_pc
     input  wire [5:0]             wb_ecode,
     input  wire [8:0]             wb_esubcode,
-    output wire [31:0]            ex_entry,    // 普通异常入口，由EENTRY提供
+    output wire [31:0]            ex_entry,    // 重填异常走 TLBRENTRY，其余异常走 EENTRY
 
     // ertn在WB生效：由CSR模块将PRMD.PPLV/PIE恢复至CRMD.PLV/IE。
     input  wire                   ertn_flush,  // WB发出的返回生效信号，同时用于流水线清空
@@ -36,6 +36,7 @@ module csr (
     input  wire                   tlbsrch_found,    // TLBSRCH是否命中，用于更新TLBIDX.NE
     input  wire [`TLB_IDX_WD-1:0] tlbsrch_index,    // TLBSRCH命中项的索引，用于更新TLBIDX.Index
     input  wire                   tlbrd_we,         // TLBRD在WB更新TLB相关CSR的使能
+    
     input  wire                   r_e,              // 读出TLB表项的存在位E，区别于单页有效位V
     input  wire [18:0]            r_vppn,
     input  wire [5:0]             r_ps,
@@ -51,6 +52,13 @@ module csr (
     input  wire [1:0]             r_mat1,
     input  wire                   r_d1,
     input  wire                   r_v1,
+    
+    // 地址翻译使用已提交的 CSR 状态。
+    output wire                   csr_mapped,   // 采用映射地址翻译模式
+    output wire [1:0]             csr_plv,      // 当前特权态
+    output wire [31:0]            csr_dmw0,     // 直接映射窗口0
+    output wire [31:0]            csr_dmw1,     // 直接映射窗口1
+
     output wire [`TLB_IDX_WD-1:0] csr_tlbidx_index, // TLBIDX.Index，供TLBRD和TLBWR选择表项
     output wire [5:0]             csr_tlbidx_ps,    // TLBIDX.PS，作为写入TLB的页大小编码
     output wire [18:0]            csr_tlbehi_vppn,  // TLBEHI.VPPN，供TLBSRCH查询及TLB写入使用
@@ -64,82 +72,97 @@ module csr (
 // crmd：特权级plv，中断使能ie，直接地址翻译模式da，映射地址翻译模式pg，
 // PLV对应[1:0]，IE对应[2]；DA/PG对应[3]/[4]，选择地址翻译模式。
 // DATF对应[6:5]、DATM对应[8:7]，分别记录直接地址翻译模式下取指和数据访存的属性。
-reg [1:0] crmd_plv;
-reg       crmd_ie;
-reg       crmd_da;
-reg       crmd_pg;
-reg [1:0] crmd_datf;
-reg [1:0] crmd_datm;
+reg  [ 1:0] crmd_plv;
+reg         crmd_ie;
+reg         crmd_da;
+reg         crmd_pg;
+reg  [ 1:0] crmd_datf;
+reg  [ 1:0] crmd_datm;
 // 异常前的特权级。
 // PPLV/PIE对应PRMD[1:0]/[2]，供ertn恢复到CRMD。
-reg [1:0] prmd_pplv;
-reg       prmd_pie;
+reg  [ 1:0] prmd_pplv;
+reg         prmd_pie;
 // ECFG.LIE[12:0]为局部中断使能，保留位[10]不能写成1。
-reg [12:0] ecfg_lie;
+reg  [12:0] ecfg_lie;
 // ESTAT.IS[1:0]由软件写，[9:2]采样硬中断，[11]由定时器置起、TICLR写1清除。
 // sw_is对应[1:0]；ecode/esubcode分别对应[21:16]/[30:22]。
-reg [1:0] estat_sw_is;  
-reg [7:0] estat_hw_is;
-reg       estat_timer_is;
-reg [5:0] estat_ecode;
-reg [8:0] estat_esubcode;
+reg  [ 1:0] estat_sw_is;  
+reg  [ 7:0] estat_hw_is;
+reg         estat_timer_is;
+reg  [ 5:0] estat_ecode;
+reg  [ 8:0] estat_esubcode;
 // BADV只在最终提交地址异常时记录错误地址，软件写无效。
-reg [31:0] badv;
+reg  [31:0] badv;
 // TID为计时器编号；TCFG控制另一个32位倒计时器，与rdcntv的64位计数器相互独立。
-reg [31:0] tid;
-reg        tcfg_en;
-reg        tcfg_periodic;
-reg [29:0] tcfg_initval;
-reg [31:0] timer_cnt;
+reg  [31:0] tid;
+reg         tcfg_en;
+reg         tcfg_periodic;
+reg  [29:0] tcfg_initval;
+reg  [31:0] timer_cnt;
 wire [31:0] tcfg_next_value;    //本次掩码写之后的完整TCFG值
 wire        ticlr_clr;          // 写1清除只捕获写动作，读值恒为0
 // 异常返回地址
-reg [31:0] era;
+reg  [31:0] era;
 
 // 异常入口地址
-reg [25:0] eentry_va;   
+reg  [25:0] eentry_va;   
 // 异常处理程序所用地址
 // SAVE0~3：软件暂存数据；异常和ertn不会自动修改它们。
-reg [31:0] save0;
-reg [31:0] save1;
-reg [31:0] save2;
-reg [31:0] save3;
+reg  [31:0] save0;
+reg  [31:0] save1;
+reg  [31:0] save2;
+reg  [31:0] save3;
 
+// MMU相关CSR
 // PALEN=32，TLBELO.PPN位于[27:8]，其余保留位读0、写忽略。
-reg [`TLB_IDX_WD-1:0] tlbidx_index;
-reg [5:0] tlbidx_ps;
-reg       tlbidx_ne;
-reg [18:0] tlbehi_vppn;
-reg [31:0] tlbelo0;
-reg [31:0] tlbelo1;
-reg [9:0] asid;
-reg [25:0] tlbrentry_pa;
-reg [31:0] dmw0;
-reg [31:0] dmw1;
+reg  [`TLB_IDX_WD-1:0] tlbidx_index;
+reg  [ 5:0] tlbidx_ps;
+reg         tlbidx_ne;
+reg  [18:0] tlbehi_vppn;
+reg  [31:0] tlbelo0;
+reg  [31:0] tlbelo1;
+reg  [ 9:0] asid;
+reg  [25:0] tlbrentry_pa;
+reg  [31:0] dmw0;   // 直接映射配置窗口 0
+reg  [31:0] dmw1;   //     ...         1
 wire [31:0] tlbidx_value; 
 wire [31:0] tlbehi_value;
 wire [31:0] asid_value;
-wire       tlb_csr_update;
-assign tlb_csr_update = !reset && !wb_ex && !ertn_flush;
-assign tlbidx_value = {tlbidx_ne, 1'b0, tlbidx_ps, {(24-`TLB_IDX_WD){1'b0}}, tlbidx_index};
-assign tlbehi_value = {tlbehi_vppn, 13'b0};
-assign asid_value = {8'b0, 8'd10, 6'b0, asid}; // ASIDBITS只读，固定返回10
+wire        tlb_csr_update;
+wire        wb_tlb_refill;
+wire        wb_tlb_exception;       // 是TLB相关异常（包括TLBR，PIF 取指也无效例外，PIL load页无效例外，PIS store页无效例外，PPI 页权限等级不合规例外，PME页修改例外）
+assign wb_tlb_refill    = wb_ex && (wb_ecode == `ECODE_TLBR);
+assign wb_tlb_exception = wb_tlb_refill || (wb_ex &&
+                           (wb_ecode == `ECODE_PIF || wb_ecode == `ECODE_PIL ||
+                            wb_ecode == `ECODE_PIS || wb_ecode == `ECODE_PPI ||
+                            wb_ecode == `ECODE_PME));
+assign tlb_csr_update   = !reset && !wb_ex && !ertn_flush;
+assign tlbidx_value     = {tlbidx_ne, 1'b0, tlbidx_ps, {(24-`TLB_IDX_WD){1'b0}}, tlbidx_index};
+assign tlbehi_value     = {tlbehi_vppn, 13'b0};
+assign asid_value       = {8'b0, 8'd10, 6'b0, asid}; // ASIDBITS只读，固定返回10
+
+assign csr_mapped       = !crmd_da && crmd_pg;
+assign csr_plv          = crmd_plv;
+assign csr_dmw0         = dmw0;
+assign csr_dmw1         = dmw1;
+
 assign csr_tlbidx_index = tlbidx_index;
-assign csr_tlbidx_ps = tlbidx_ps;
-assign csr_tlbehi_vppn = tlbehi_vppn;
-assign csr_asid = asid;
-assign csr_tlbelo0 = tlbelo0;
-assign csr_tlbelo1 = tlbelo1;
-assign tlb_w_e = (estat_ecode == `ECODE_TLBR) || !tlbidx_ne;
+assign csr_tlbidx_ps    = tlbidx_ps;
+assign csr_tlbehi_vppn  = tlbehi_vppn;
+assign csr_asid         = asid;
+assign csr_tlbelo0      = tlbelo0;
+assign csr_tlbelo1      = tlbelo1;
+// 写入TLB表项中的E位：如果是TLBR异常，要写入的TLB的E位一定为1，否则看TLBIDX的NE位，E位为NE位取反
+assign tlb_w_e          = (estat_ecode == `ECODE_TLBR) || !tlbidx_ne;   // 32位精简指令集架构文档中，对TLBFILL指令的表述中有提到
 
 // 正常的csrwr/csrxchg允许写入；异常提交或ertn生效时，屏蔽软件写请求。
-wire csr_write;
-assign csr_write = csr_we && !wb_ex && !ertn_flush;
+wire        csr_write;
+assign csr_write        = csr_we && !wb_ex && !ertn_flush;
 
 // 中断有效条件：全局使能开启，且至少一路挂起中断的局部使能开启。
 wire [12:0] estat_is;   // 各中断源拼合后的状态，区别于异常原因编码
-assign estat_is = {1'b0, estat_timer_is, 1'b0, estat_hw_is, estat_sw_is};
-assign has_int = ((estat_is & ecfg_lie) != 13'b0) && crmd_ie;
+assign estat_is         = {1'b0, estat_timer_is, 1'b0, estat_hw_is, estat_sw_is};
+assign has_int          = ((estat_is & ecfg_lie) != 13'b0) && crmd_ie;
 
 // 普通异常保留地址翻译配置；CRMD.DA/PG/DATF/DATM现在支持软件掩码写入。
 // CRMD的PLV/IE更新优先级：复位 > 异常提交 > ertn恢复 > CSR掩码写。
@@ -176,7 +199,7 @@ always @(posedge clk) begin
         crmd_datf <= 2'b0;
         crmd_datm <= 2'b0;
     end else begin
-        if (wb_ex && wb_ecode == `ECODE_TLBR) begin
+        if (wb_tlb_refill) begin
             crmd_da <= 1'b1;
             crmd_pg <= 1'b0;
         end else if (ertn_flush && estat_ecode == `ECODE_TLBR) begin
@@ -256,7 +279,7 @@ always @(posedge clk) begin
         badv <= 32'b0;
     else if (wb_ex && wb_ecode == `ECODE_ADE && wb_esubcode == 9'b0)    // 当前仅有ADEF
         badv <= wb_pc;
-    else if (wb_ex && wb_ecode == `ECODE_ALE)
+    else if (wb_tlb_exception || (wb_ex && wb_ecode == `ECODE_ALE))
         badv <= wb_vaddr;   // 使用完整有效地址，不能使用load结果或地址低两位
 end
 
@@ -357,6 +380,8 @@ always @(posedge clk) begin
         asid <= 10'b0;
         tlbelo0 <= 32'b0;
         tlbelo1 <= 32'b0;
+    end else if (wb_tlb_exception) begin    // 架构要求，TLB相关异常时，要将VPPN放在TLBEHI中
+        tlbehi_vppn <= wb_vaddr[31:13];
     end else if (tlb_csr_update && tlbrd_we) begin
         tlbehi_vppn <= r_e ? r_vppn : 19'b0;
         asid <= r_e ? r_asid : 10'b0;
@@ -432,6 +457,7 @@ assign csr_read_data = ({32{csr_num == `CSR_CRMD  }} & crmd_value)
 assign csr_rvalue = {32{csr_re}} & csr_read_data;
 // 返回地址与异常入口持续输出，不受csr_re或当前csr_num的影响。
 assign ertn_entry = era;
-assign ex_entry   = {eentry_va, 6'b0};
+// 异常处理程序地址如果是TLB重填异常，会单独用TLBRENTRY的物理地址，其余异常用EENTRY的地址
+assign ex_entry   = wb_tlb_refill ? {tlbrentry_pa, 6'b0} : {eentry_va, 6'b0};
 
 endmodule

@@ -72,7 +72,7 @@ wire        csr_hazard;   // ID需要EX/MEM中CSR指令将写回的通用寄存�
 // 前面的指令将改变中断判断所用的CSR状态，而ID现在看到的还是旧状态，所以需要停顿。
 // 这与csr_hazard等待CSR指令返回的通用寄存器结果是两种不同的情况。
 wire        int_state_hazard;
-wire        ID_interrupt;
+wire        ID_interrupt;       // 给当前有效指令附加 INT（可响应中断）标记
 wire        ID_has_exception;
 wire [`EXCEPTION_BUS_WD-1:0] ID_exception_flags;
 // 用于解决时序违例，而让涉及前递的跳转指令阻塞在ID级直到EX级指令流入MEM级
@@ -132,11 +132,13 @@ end
 
 wire [31:0] ID_pc;
 wire [31:0] inst;
-wire        ID_adef;
+wire [`IF_EXCEPTION_BUS_WD-1:0] ID_fetch_exception_flags; // 来自 IF 的 {ADEF, TLBR, PIF, PPI}
+wire        ID_fetch_exception;
+wire [ 2:0] ID_decode_exception_flags; // 本级译码结果 {INE, BRK, SYS}
 
 assign {ID_pc,
         inst,
-        ID_adef}    = ID_data;
+        ID_fetch_exception_flags} = ID_data;
 
 wire        ID_rf_we;
 wire [ 4:0] ID_dest;
@@ -275,8 +277,8 @@ wire        inst_csrwr;
 wire        inst_csrxchg;
 wire        inst_ertn;
 wire        inst_csr;
-wire        inst_syscall;
-wire        inst_break;
+wire        inst_syscall;       // 译码匹配 syscall，产生 SYS 系统调用异常
+wire        inst_break;         // 译码匹配 break，产生 BRK 断点异常
 wire        inst_rdcntvl_w;
 wire        inst_rdcntvh_w;
 wire        inst_rdcntid;
@@ -287,7 +289,7 @@ wire        inst_tlbfill;
 wire        inst_invtlb; 
 wire        inst_tlb;
 wire        inst_known;     // 当前真正实现的指令集合，包含三条rdcnt指令
-wire        inst_ine;
+wire        inst_ine;           // 译码无法识别指令编码，产生 INE 指令不存在异常
 
 wire        inst_cond_branch;
 wire        inst_store;
@@ -440,17 +442,17 @@ assign inst_known   = inst_add_w     | inst_sub_w     | inst_slt         | inst_
                       inst_load      | inst_store     | inst_cond_branch | inst_jirl     | inst_b     | inst_bl      |
                       inst_csr       | inst_ertn      | inst_syscall     | inst_break    |
                       inst_rdcntvl_w | inst_rdcntvh_w | inst_rdcntid     | inst_tlb;
+
+// ID 检测 INE（无法识别的指令编码）、BRK（break）和 SYS（syscall）。
+// CSR 有可响应的中断时，ID 为当前指令附加 INT 标记，提交时优先报告 INT。
+// IF 已标记异常时，跳过占位指令的译码异常判断，并将取指异常继续传给 EX。
 assign inst_ine     = !inst_known;
-// 这里只附加异常信息，真正报告在WB。ADEF对应的RAM数据可无意义，不能据此正常执行。
-// INT优先于ADEF；ID的INE/BRK/SYS互斥，ALE留给EX检测。
-assign ID_exception_flags = ID_refetch ? {`EXCEPTION_BUS_WD{1'b0}} :
-                            {ID_interrupt, ID_adef, inst_ine, inst_break, inst_syscall, 1'b0};
-assign ID_has_exception = ID_exception_flags[`EXC_INT]  |
-                          ID_exception_flags[`EXC_ADEF] |
-                          ID_exception_flags[`EXC_INE]  |
-                          ID_exception_flags[`EXC_BRK]  |
-                          ID_exception_flags[`EXC_SYS]  |
-                          ID_exception_flags[`EXC_ALE];
+assign ID_fetch_exception        = (ID_fetch_exception_flags != 0);
+assign ID_decode_exception_flags = (ID_fetch_exception) ? 3'b0 : {inst_ine, inst_break, inst_syscall};
+assign ID_exception_flags   = (ID_refetch) ? {`EXCEPTION_BUS_WD{1'b0}} :
+                              {ID_interrupt, ID_fetch_exception_flags, ID_decode_exception_flags,
+                              {(1 + `DATA_TLB_EXC_WD){1'b0}}};   // 低位填充0，1位ALE和5位TLB相关异常(EX级)
+assign ID_has_exception     = (ID_exception_flags != 0);
 
 assign ID_csr_re     = (inst_csr | inst_rdcntid) && !ID_has_exception && !ID_refetch;  // rdcntid复用WB读CSR的通路
 assign ID_csr_we     = (inst_csrwr | inst_csrxchg) && !ID_has_exception && !ID_refetch;

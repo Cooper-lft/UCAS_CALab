@@ -17,7 +17,7 @@ module tlb
     output wire [               1:0] s0_mat,
     output wire                      s0_d,
     output wire                      s0_v,
-    output wire [$clog2(TLBNUM)-1:0] s0_index,
+    output wire [$clog2(TLBNUM)-1:0] s0_index,  // 关键字$clog2()是对括号内的数以2为底取对数的结果向上取整(ceiling)
 
     // search port 1 (for load/store)
     input  wire [              18:0] s1_vppn,
@@ -74,74 +74,97 @@ module tlb
     output wire                      r_v1
 );
 
-reg                      tlb_e      [0:TLBNUM-1];
-reg [              18:0] tlb_vppn   [0:TLBNUM-1];
-reg [               5:0] tlb_ps     [0:TLBNUM-1];
-reg [               9:0] tlb_asid   [0:TLBNUM-1];
-reg                      tlb_g      [0:TLBNUM-1];
-reg [              19:0] tlb_ppn0   [0:TLBNUM-1];
-reg [               1:0] tlb_plv0   [0:TLBNUM-1];
-reg [               1:0] tlb_mat0   [0:TLBNUM-1];
-reg                      tlb_d0     [0:TLBNUM-1];
-reg                      tlb_v0     [0:TLBNUM-1];
-reg [              19:0] tlb_ppn1   [0:TLBNUM-1];
-reg [               1:0] tlb_plv1   [0:TLBNUM-1];
-reg [               1:0] tlb_mat1   [0:TLBNUM-1];
-reg                      tlb_d1     [0:TLBNUM-1];
-reg                      tlb_v1     [0:TLBNUM-1];
+reg        tlb_e      [0:TLBNUM-1];
+reg [18:0] tlb_vppn   [0:TLBNUM-1];
+reg [ 5:0] tlb_ps     [0:TLBNUM-1];
+reg [ 9:0] tlb_asid   [0:TLBNUM-1];
+reg        tlb_g      [0:TLBNUM-1];
+reg [19:0] tlb_ppn0   [0:TLBNUM-1];
+reg [ 1:0] tlb_plv0   [0:TLBNUM-1];
+reg [ 1:0] tlb_mat0   [0:TLBNUM-1];
+reg        tlb_d0     [0:TLBNUM-1];
+reg        tlb_v0     [0:TLBNUM-1];
+reg [19:0] tlb_ppn1   [0:TLBNUM-1];
+reg [ 1:0] tlb_plv1   [0:TLBNUM-1];
+reg [ 1:0] tlb_mat1   [0:TLBNUM-1];
+reg        tlb_d1     [0:TLBNUM-1];
+reg        tlb_v1     [0:TLBNUM-1];
 
-// PS 是页大小的 log2；本环境使用 12/21，也支持 22。
-function page_match;
-    input [18:0] query, entry;
-    input [5:0] ps;
+// LoongArch32 精简版支持 PS=12 和 PS=21，分别对应单页 4 KB 和 2 MB。
+// 这里的function是可综合的，本质上是封装组合逻辑。按 PS 选择虚双页号的比较范围。
+function page_match;            // verilog函数写法，这里没有显式声明返回值page_match的位宽(在关键字function和函数名之间声明)，则默认为1bit
+    input [18:0] query, entry;  // query是待查找的虚双页号， entry是TLB表项中记录的虚双页号
+    input [5:0] ps;             // TLB表项中记录的页大小（2的幂数）
     begin
         case (ps)
             6'd12: page_match = (query == entry);
             6'd21: page_match = (query[18:9] == entry[18:9]);
-            6'd22: page_match = (query[18:10] == entry[18:10]);
             default: page_match = 1'b0;
         endcase
     end
 endfunction
 
+// generate-for循环语句，用于在模块内部批量生成重复的硬件结构，generate-for在设计展开阶段执行，而不是在硬件运行时执行（空间展开）
+// 对每个TLB表项生成一个查找比较，无效化判断和寄存器写入逻辑
 wire [TLBNUM-1:0] match0, match1;
+wire [31:0] s1_entry_data [0:TLBNUM-1];
+wire [31:0] s1_read_data;
 genvar i;
 generate
-for (i = 0; i < TLBNUM; i = i + 1) begin: entries
-    wire asid_match = s1_asid == tlb_asid[i];
-    wire vpn_match = page_match(s1_vppn, tlb_vppn[i], tlb_ps[i]);
-    wire invalidate = (invtlb_op == 0 || invtlb_op == 1)
-        || (invtlb_op == 2 && tlb_g[i])
-        || (invtlb_op == 3 && !tlb_g[i])
-        || (invtlb_op == 4 && !tlb_g[i] && asid_match)
-        || (invtlb_op == 5 && !tlb_g[i] && asid_match && vpn_match)
-        || (invtlb_op == 6 && (tlb_g[i] || asid_match) && vpn_match);
-    assign match0[i] = tlb_e[i] && (tlb_g[i] || s0_asid == tlb_asid[i])
-                      && page_match(s0_vppn, tlb_vppn[i], tlb_ps[i]);
-    assign match1[i] = tlb_e[i] && (tlb_g[i] || asid_match) && vpn_match;
-    // 接口没有 reset；使用前应写入或 INVTLB 清空。写同项优先于无效化。
-    always @(posedge clk) begin
-        if (we && w_index == i) begin
-            tlb_e[i]     <= w_e;
-            tlb_vppn[i]  <= w_vppn;
-            tlb_ps[i]    <= w_ps;
-            tlb_asid[i]  <= w_asid;
-            tlb_g[i]     <= w_g;
-            tlb_ppn0[i]  <= w_ppn0;
-            tlb_plv0[i]  <= w_plv0;
-            tlb_mat0[i]  <= w_mat0;
-            tlb_d0[i]    <= w_d0;
-            tlb_v0[i]    <= w_v0;
-            tlb_ppn1[i]  <= w_ppn1;
-            tlb_plv1[i]  <= w_plv1;
-            tlb_mat1[i]  <= w_mat1;
-            tlb_d1[i]    <= w_d1;
-            tlb_v1[i]    <= w_v1;
-        end else if (invtlb_valid && invalidate) begin
-            tlb_e[i]     <= 1'b0;
+    for (i = 0; i < TLBNUM; i = i + 1) begin: entries   //  块名称：entries(为生成的代码块指定名称).最终会展开成entries[0],entries[1]等代码块名称，因此这里虽然不同代码块声明了同名变量，但是互不影响
+        // 在声明时赋值，这里是连续赋值，等同于先声明wire后再assign
+        wire asid_match = s1_asid == tlb_asid[i];
+        wire vpn_match  = page_match(s1_vppn, tlb_vppn[i], tlb_ps[i]);  // 调用函数，获取返回值
+        wire invalidate = (invtlb_op == 0 || invtlb_op == 1)
+            || (invtlb_op == 2 && tlb_g[i])
+            || (invtlb_op == 3 && !tlb_g[i])
+            || (invtlb_op == 4 && !tlb_g[i] && asid_match)
+            || (invtlb_op == 5 && !tlb_g[i] && asid_match   && vpn_match)
+            || (invtlb_op == 6 && (tlb_g[i] || asid_match)  && vpn_match);
+        assign match0[i] = tlb_e[i] && (tlb_g[i] || s0_asid == tlb_asid[i])
+                                    && page_match(s0_vppn, tlb_vppn[i], tlb_ps[i]);
+        assign match1[i] = tlb_e[i] && (tlb_g[i] || asid_match) && vpn_match;
+
+        // 用每项自身的 PS 并行选奇偶页，命中多项时仍只取最低索引。
+        wire s1_odd_page = (tlb_ps[i] == 6'd21) ? s1_vppn[8] : s1_va_bit12;
+        wire s1_entry_selected;
+        if (i == 0) begin : first_s1_entry
+            assign s1_entry_selected = match1[i];
+        end else begin : later_s1_entry
+            assign s1_entry_selected = match1[i] && !(|match1[i-1:0]);
+        end
+        assign s1_entry_data[i] = {32{s1_entry_selected}} & {
+            tlb_ps[i],
+            s1_odd_page ? tlb_ppn1[i] : tlb_ppn0[i],
+            s1_odd_page ? tlb_plv1[i] : tlb_plv0[i],
+            s1_odd_page ? tlb_mat1[i] : tlb_mat0[i],
+            s1_odd_page ? tlb_d1[i]   : tlb_d0[i],
+            s1_odd_page ? tlb_v1[i]   : tlb_v0[i]
+        };
+
+        // 接口没有 reset；使用前应写入或 INVTLB 清空。写同项优先于无效化。
+        always @(posedge clk) begin
+            if (we && w_index == i) begin
+                tlb_e[i]     <= w_e;
+                tlb_vppn[i]  <= w_vppn;
+                tlb_ps[i]    <= w_ps;
+                tlb_asid[i]  <= w_asid;
+                tlb_g[i]     <= w_g;
+                tlb_ppn0[i]  <= w_ppn0;
+                tlb_plv0[i]  <= w_plv0;
+                tlb_mat0[i]  <= w_mat0;
+                tlb_d0[i]    <= w_d0;
+                tlb_v0[i]    <= w_v0;
+                tlb_ppn1[i]  <= w_ppn1;
+                tlb_plv1[i]  <= w_plv1;
+                tlb_mat1[i]  <= w_mat1;
+                tlb_d1[i]    <= w_d1;
+                tlb_v1[i]    <= w_v1;
+            end else if (invtlb_valid && invalidate) begin
+                tlb_e[i]     <= 1'b0;
+            end
         end
     end
-end
 endgenerate
 
 assign r_e      = tlb_e[r_index];
@@ -168,10 +191,9 @@ always @(*) begin
     for (j0 = TLBNUM-1; j0 >= 0; j0 = j0-1)
         if (match0[j0]) index0 = j0;
 end
-assign s0_found = |match0;
-assign s0_index = index0;
-wire odd0 = tlb_ps[index0] == 6'd12 ? s0_va_bit12 :
-            tlb_ps[index0] == 6'd21 ? s0_vppn[8] : s0_vppn[9];
+assign  s0_found = |match0;
+assign  s0_index = index0;
+wire    odd0 = (tlb_ps[index0] == 6'd21) ? s0_vppn[8] : s0_va_bit12;
 assign s0_ps    = s0_found ? tlb_ps[index0] : 6'b0;
 assign s0_ppn   = s0_found ? (odd0 ? tlb_ppn1[index0] : tlb_ppn0[index0]) : 20'b0;
 assign s0_plv   = s0_found ? (odd0 ? tlb_plv1[index0] : tlb_plv0[index0]) : 2'b0;
@@ -189,13 +211,17 @@ always @(*) begin
 end
 assign s1_found = |match1;
 assign s1_index = index1;
-wire odd1 = tlb_ps[index1] == 6'd12 ? s1_va_bit12 :
-            tlb_ps[index1] == 6'd21 ? s1_vppn[8] : s1_vppn[9];
-assign s1_ps    = s1_found ? tlb_ps[index1] : 6'b0;
-assign s1_ppn   = s1_found ? (odd1 ? tlb_ppn1[index1] : tlb_ppn0[index1]) : 20'b0;
-assign s1_plv   = s1_found ? (odd1 ? tlb_plv1[index1] : tlb_plv0[index1]) : 2'b0;
-assign s1_mat   = s1_found ? (odd1 ? tlb_mat1[index1] : tlb_mat0[index1]) : 2'b0;
-assign s1_d     = s1_found ? (odd1 ? tlb_d1[index1] : tlb_d0[index1]) : 1'b0;
-assign s1_v     = s1_found ? (odd1 ? tlb_v1[index1] : tlb_v0[index1]) : 1'b0;
+// 按位归约已选表项。未命中时所有表项都输出零。
+genvar s1_bit, s1_entry;
+generate
+    for (s1_bit = 0; s1_bit < 32; s1_bit = s1_bit + 1) begin : s1_data_bits
+        wire [TLBNUM-1:0] entry_bits;
+        for (s1_entry = 0; s1_entry < TLBNUM; s1_entry = s1_entry + 1) begin : s1_entries
+            assign entry_bits[s1_entry] = s1_entry_data[s1_entry][s1_bit];
+        end
+        assign s1_read_data[s1_bit] = |entry_bits;
+    end
+endgenerate
+assign {s1_ps, s1_ppn, s1_plv, s1_mat, s1_d, s1_v} = s1_read_data;
 
 endmodule

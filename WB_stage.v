@@ -18,8 +18,8 @@ module WB_stage (
     output wire        wb_refetch,             // 重取记录清空流水线，IF使用WB_pc作为目标
     output wire        mmu_state_pending_WB,
     output wire        tlbsrch_pending_WB,
-    output wire        tlbsrch_we,             // 将EX保存的查找结果写入TLBIDX
-    output wire        tlbsrch_found,
+    output wire        tlbsrch_we,              // 将EX保存的查找结果写入TLBIDX
+    output wire        tlbsrch_found,           // 从EX级流到WB级，是该指令在EX级的s1_found
     output wire [`TLB_IDX_WD-1:0] tlbsrch_index,
     output wire        tlbrd_we,               // 在WB读取TLB并更新相关CSR
     output wire        tlbwr_we,               // 在WB按TLBIDX.Index写TLB
@@ -37,7 +37,7 @@ module WB_stage (
     output wire        wb_ex,       // 有效异常指令到达WB，统一报告异常并清空年轻指令
     output wire [5:0]  wb_ecode,    // 异常类型编码，送CSR.ESTAT
     output wire [8:0]  wb_esubcode, // 本阶段所有已实现异常的子码均为0，包括ADEF
-    output wire [31:0] wb_vaddr,    // 交给CSR的完整数据地址；ADEF应改用wb_pc更新BADV
+    output wire [31:0] wb_vaddr,    // 交给 CSR 的异常访问虚地址
     // WB中的CSR写指令或ertn将在本周期结束的时钟沿更新中断使能或中断状态。
     // ID在本周期内看到的仍是更新前的值，所以即使前面的指令已经到WB，ID也不能提前发射。
     // CSR写入生效后再判断中断；若是ertn，当前ID指令会被ertn_flush取消。
@@ -60,7 +60,7 @@ wire [`CSR_NUM_WD-1:0] WB_csr_num; // 当前锁存指令的CSR编号
 wire [31:0] WB_csr_wmask;    // 从ID一路携带至此的写掩码
 wire [31:0] WB_csr_wvalue;   // 从ID一路携带至此的写入值
 wire        WB_is_ertn;      // 当前锁存指令是否为ertn
-wire [`EXCEPTION_BUS_WD-1:0] WB_exception_flags;
+wire [`EXCEPTION_BUS_WD-1:0] WB_exception_flags; // 待提交记录的异常向量，位定义见 mycpu.vh
 wire        WB_has_exception;
 wire [31:0] WB_vaddr;
 
@@ -109,42 +109,47 @@ assign {WB_pc_r,
 
 // 数据直接输出；无效拍的值无意义，由写使能、前递valid及调试端有效性判断屏蔽。
 assign WB_pc       = WB_pc_r;
-assign WB_rf_we    = WB_valid && WB_gr_we && !WB_is_ertn && !pipeline_flush && !reset;
+assign WB_rf_we    = WB_commit && WB_gr_we && !WB_is_ertn;
 assign WB_dest     = WB_dest_r;
 // 三条CSR指令均返回CSR旧值；后续CSR模块应先组合读旧值，再在时钟沿完成写入。
 assign WB_res      = WB_csr_re ? csr_rvalue : WB_normal_res;
 
 // valid为0时，流水寄存器中的残留控制位不得触发CSR读写或ertn返回。
 // CSR写使能不依赖rd是否为r0：即使丢弃读回值，指令仍可更新CSR。
-assign csr_re      = WB_valid && WB_csr_re && !pipeline_flush && !reset;
-assign csr_we      = WB_valid && WB_csr_we && !pipeline_flush && !reset;
+assign csr_re      = WB_commit && WB_csr_re;
+assign csr_we      = WB_commit && WB_csr_we;
 assign csr_num     = WB_csr_num;
 assign csr_wmask   = WB_csr_wmask;
 assign csr_wvalue  = WB_csr_wvalue;
-assign WB_has_exception = WB_exception_flags[`EXC_INT]  |
-                          WB_exception_flags[`EXC_ADEF] |
-                          WB_exception_flags[`EXC_INE]  |
-                          WB_exception_flags[`EXC_BRK]  |
-                          WB_exception_flags[`EXC_SYS]  |
-                          WB_exception_flags[`EXC_ALE];
-assign wb_ex       = WB_valid && WB_has_exception && !WB_refetch && !reset;
+// WB 根据前级的标记为可提交的异常选择例外码，由 wb_ex 通知 CSR 并清空流水线。
+assign WB_has_exception     = (WB_exception_flags != 0);
+assign wb_ex       = WB_valid && WB_readygo && WB_has_exception && !WB_refetch && !reset;
 // 手册6.2.2：同一条指令INT优先，其后为取指、译码、执行异常;(译码级例外)INE/BRK/SYS译码互斥。
 // 不同指令的异常由顺序到达WB及冲刷保证较老指令优先，不能用类型优先级越过较老指令。
-assign wb_ecode    = WB_exception_flags[`EXC_INT]  ? `ECODE_INT :
-                     WB_exception_flags[`EXC_ADEF] ? `ECODE_ADE :
-                     WB_exception_flags[`EXC_INE]  ? `ECODE_INE :
-                     WB_exception_flags[`EXC_BRK]  ? `ECODE_BRK :
-                     WB_exception_flags[`EXC_SYS]  ? `ECODE_SYS :
-                     WB_exception_flags[`EXC_ALE]  ? `ECODE_ALE : `ECODE_INT;
+assign wb_ecode    = WB_exception_flags[`EXC_INT]     ? `ECODE_INT :
+                     WB_exception_flags[`EXC_ADEF]    ? `ECODE_ADE :
+                     WB_exception_flags[`EXC_IF_TLBR] ? `ECODE_TLBR :
+                     WB_exception_flags[`EXC_PIF]     ? `ECODE_PIF :
+                     WB_exception_flags[`EXC_IF_PPI]  ? `ECODE_PPI :
+                     WB_exception_flags[`EXC_INE]     ? `ECODE_INE :
+                     WB_exception_flags[`EXC_BRK]     ? `ECODE_BRK :
+                     WB_exception_flags[`EXC_SYS]     ? `ECODE_SYS :
+                     WB_exception_flags[`EXC_ALE]     ? `ECODE_ALE :
+                     WB_exception_flags[`EXC_EX_TLBR] ? `ECODE_TLBR :
+                     WB_exception_flags[`EXC_PIL]     ? `ECODE_PIL :
+                     WB_exception_flags[`EXC_PIS]     ? `ECODE_PIS :
+                     WB_exception_flags[`EXC_EX_PPI]  ? `ECODE_PPI :
+                     WB_exception_flags[`EXC_PME]     ? `ECODE_PME : `ECODE_INT;
 assign wb_esubcode = 9'b0;
 assign wb_vaddr    = WB_vaddr;
-assign ertn_flush  = WB_valid && WB_is_ertn && !wb_ex && !WB_refetch && !reset; 
+assign ertn_flush  = WB_valid && WB_readygo && WB_is_ertn && !wb_ex && !WB_refetch && !reset; 
 assign int_state_pending_WB = WB_valid && !reset && !WB_has_exception && !WB_refetch &&
                               (WB_is_ertn || (WB_csr_we && `CSR_INT_RELATED(WB_csr_num)));
 
 // 重取保持原有CSR状态和特权级；真实异常不会由这条被取消的旧记录提交。
 assign wb_refetch       = WB_valid && WB_refetch && !reset;
-assign WB_commit        = WB_valid && !reset && !pipeline_flush;
+// WB_commit：WB级指令是否可以提交。表示当前指令所可能产生的效果是否可以生效：如果是有异常的指令，是不允许对csr，tlb，regfile等产生影响的
+assign WB_commit        = WB_valid && WB_readygo && !reset && !pipeline_flush;
 assign tlbsrch_we       = WB_commit && WB_tlb_op[`TLB_SRCH];
 assign tlbsrch_found    = WB_tlbsrch_found;
 assign tlbsrch_index    = WB_tlbsrch_index;
